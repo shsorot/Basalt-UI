@@ -10,6 +10,7 @@ use api::{post_control_async, spawn_poller, TelemetryState};
 use config_mgr::{
     create_backup, install_model_into_config, list_backups, load_basalt_config_raw, load_prefs,
     restore_backup, save_basalt_config_raw, save_prefs, BackupEntry, UiPrefs,
+    OFFICIAL_BASALT_REPO,
 };
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
 use hf::{list_local_basalt_files, HfManager};
@@ -37,6 +38,7 @@ enum Tab {
 struct BasaltUiApp {
     prefs: UiPrefs,
     base_url_shared: Arc<Mutex<String>>,
+    port_shared: Arc<Mutex<u16>>,
     telemetry: Arc<Mutex<TelemetryState>>,
     proc_mgr: ProcessManager,
     hf: HfManager,
@@ -80,11 +82,14 @@ impl BasaltUiApp {
         apply_basalt_theme(&cc.egui_ctx);
 
         let prefs = load_prefs();
+        let initial_port = parse_port(&prefs.server_url);
         let base_url_shared = Arc::new(Mutex::new(prefs.server_url.clone()));
+        let port_shared = Arc::new(Mutex::new(initial_port));
         let telemetry = Arc::new(Mutex::new(TelemetryState::default()));
         spawn_poller(base_url_shared.clone(), telemetry.clone());
 
         let proc_mgr = ProcessManager::default();
+        proc_mgr.spawn_instance_scanner(port_shared.clone());
         let root = PathBuf::from(&prefs.basalt_root);
         proc_mgr.refresh_git_and_toolchain(root.clone(), false);
 
@@ -95,6 +100,7 @@ impl BasaltUiApp {
         Self {
             prefs,
             base_url_shared,
+            port_shared,
             telemetry,
             proc_mgr,
             hf: HfManager::default(),
@@ -130,13 +136,7 @@ impl BasaltUiApp {
     }
 
     fn server_port(&self) -> u16 {
-        self.prefs
-            .server_url
-            .rsplit(':')
-            .next()
-            .and_then(|s| s.split('/').next())
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(8080)
+        parse_port(&self.prefs.server_url)
     }
 
     fn notify(&mut self, msg: impl Into<String>, color: Color32) {
@@ -148,6 +148,16 @@ impl BasaltUiApp {
         self.local_models = list_local_basalt_files(&root.join("models"));
         self.backups = list_backups(&root);
         self.last_local_scan = Instant::now();
+    }
+
+    fn apply_new_basalt_root(&mut self, new_root: PathBuf) {
+        self.prefs.basalt_root = new_root.display().to_string();
+        save_prefs(&self.prefs);
+        self.config_editor = load_basalt_config_raw(&new_root).unwrap_or_else(|e| format!("// {e}"));
+        self.config_dirty = false;
+        self.refresh_local_files();
+        self.proc_mgr.refresh_git_and_toolchain(new_root.clone(), false);
+        self.notify(format!("Basalt path set to {}", new_root.display()), OK);
     }
 
     fn prefill_install_form(&mut self, filename: &str, size_bytes: u64) {
@@ -238,9 +248,10 @@ impl BasaltUiApp {
 
                     ui.add_space(6.0);
 
-                    // Explicit Start / Stop controls (zero hidden watchdogs)
+                    // Explicit Start / Stop controls (zero hidden watchdogs; auto-attaches to existing instances)
                     let managed = self.proc_mgr.managed_running.load(Ordering::SeqCst);
-                    let is_up = snap.online || managed;
+                    let attached_pid = self.proc_mgr.attached_pid.load(Ordering::SeqCst);
+                    let is_up = snap.online || managed || attached_pid != 0;
                     if !is_up {
                         if accent_button(ui, "Start Basalt", OK).clicked() {
                             let root = self.root_path();
@@ -261,6 +272,15 @@ impl BasaltUiApp {
                         if accent_button(ui, "Stop Basalt", ERR).clicked() {
                             self.proc_mgr.stop_basalt(self.server_port());
                             self.notify("Stopped Basalt (VRAM freed).", WARN);
+                        }
+                        if !managed && attached_pid != 0 {
+                            ui.label(
+                                RichText::new(format!("Attached (PID {attached_pid})"))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(WARN),
+                            )
+                            .on_hover_text("Attached automatically to an existing/orphaned Basalt instance. Click 'Stop Basalt' to terminate it cleanly, or close this window to detach.");
                         }
                     }
 
@@ -594,6 +614,73 @@ impl BasaltUiApp {
 
             ui.add_space(8.0);
 
+            // Detected / Orphaned Basalt OS processes (allows attaching or killing stray background engines)
+            let instances = self.proc_mgr.detected_instances.lock().unwrap().clone();
+            let attached_pid = self.proc_mgr.attached_pid.load(Ordering::SeqCst);
+            let orphan_count = instances.iter().filter(|i| !i.is_managed).count();
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("BASALT PROCESSES ({})", instances.len()))
+                            .monospace()
+                            .size(11.5)
+                            .strong()
+                            .color(if orphan_count > 0 { WARN } else { FG_2 }),
+                    );
+                    if orphan_count > 0 {
+                        ui.label(
+                            RichText::new(format!("{orphan_count} external/orphaned"))
+                                .monospace()
+                                .size(11.0)
+                                .color(WARN),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if accent_button(ui, "Kill All External / Orphans", ERR).clicked() {
+                                self.proc_mgr.kill_all_orphans();
+                            }
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                if instances.is_empty() {
+                    ui.label(RichText::new("No basalt.exe processes running on this machine.").color(FG_3));
+                } else {
+                    for inst in &instances {
+                        let role = if inst.is_managed {
+                            ("Managed by UI", OK)
+                        } else if inst.pid == attached_pid {
+                            ("Attached (External)", WARN)
+                        } else if inst.is_port_listener {
+                            ("Port Listener (External)", WARN)
+                        } else {
+                            ("Orphan / Worker", ACCENT)
+                        };
+                        let ram_str = if inst.mem_kib > 0 {
+                            format!("{:.2} GiB RAM", inst.mem_kib as f64 / (1024.0 * 1024.0))
+                        } else {
+                            "listener".to_string()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("PID {:<6}", inst.pid)).monospace().strong().color(FG));
+                            ui.label(RichText::new(role.0).monospace().size(11.5).color(role.1));
+                            ui.label(RichText::new(format!("· {ram_str}")).monospace().size(11.5).color(FG_3));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button(RichText::new("Kill").color(ERR)).clicked() {
+                                    self.proc_mgr.kill_specific_pid(inst.pid);
+                                }
+                                if !inst.is_managed && inst.pid != attached_pid {
+                                    if ui.small_button("Attach").clicked() {
+                                        self.proc_mgr.attach_to_pid(inst.pid);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+
             // Recent Requests table
             ui.group(|ui| {
                 ui.label(RichText::new("RECENT REQUESTS").monospace().size(11.5).strong().color(FG_2));
@@ -905,6 +992,61 @@ impl BasaltUiApp {
             });
             ui.add_space(4.0);
 
+            // Basalt install path (use existing setup OR pick a folder to clone into)
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Basalt Folder:").monospace().color(FG_2));
+                let root_edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.prefs.basalt_root)
+                        .hint_text(r"F:\Basalt")
+                        .desired_width(300.0),
+                );
+                if root_edit.lost_focus() {
+                    let p = self.root_path();
+                    self.apply_new_basalt_root(p);
+                }
+                if ui.button("Browse Existing...").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.apply_new_basalt_root(dir);
+                    }
+                }
+            });
+
+            // Git repository URL (official or any fork) + branch
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Git Repo URL: ").monospace().color(FG_2));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.prefs.git_repo_url)
+                            .hint_text(OFFICIAL_BASALT_REPO)
+                            .desired_width(340.0),
+                    )
+                    .changed()
+                {
+                    save_prefs(&self.prefs);
+                }
+                ui.label(RichText::new("Branch:").monospace().color(FG_2));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.prefs.git_branch)
+                            .hint_text("main")
+                            .desired_width(90.0),
+                    )
+                    .changed()
+                {
+                    save_prefs(&self.prefs);
+                }
+                if ui
+                    .small_button("Official")
+                    .on_hover_text(OFFICIAL_BASALT_REPO)
+                    .clicked()
+                {
+                    self.prefs.git_repo_url = OFFICIAL_BASALT_REPO.to_string();
+                    self.prefs.git_branch = "main".to_string();
+                    save_prefs(&self.prefs);
+                }
+            });
+
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if gi.is_repo {
                     let behind = gi.behind.map(|n| if n == 0 { "up to date".into() } else { format!("{n} commit(s) behind origin") }).unwrap_or_else(|| "fetch to check".into());
@@ -912,8 +1054,11 @@ impl BasaltUiApp {
                     if !gi.binary_version.is_empty() {
                         ui.label(RichText::new(format!("· Binary: {}", gi.binary_version)).monospace().color(OK));
                     }
+                    if !gi.remote_url.is_empty() {
+                        ui.label(RichText::new(format!("· Origin: {}", gi.remote_url)).monospace().size(11.0).color(FG_3));
+                    }
                 } else {
-                    ui.label(RichText::new("No .git repository detected in Basalt root — click Clone & Build to clone jesdga95/basalt.").color(WARN));
+                    ui.label(RichText::new("Folder is not a git repo — pick an existing Basalt repo above or click 'Clone Repo' to download from official/fork.").color(WARN));
                 }
             });
             if !gi.subject.is_empty() {
@@ -954,20 +1099,48 @@ impl BasaltUiApp {
             });
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!busy, |ui| {
-                    if ui.button("Check Updates (git fetch)").clicked() {
-                        self.proc_mgr.refresh_git_and_toolchain(self.root_path(), true);
-                    }
-                    if ui.button("Git Pull").clicked() {
-                        self.proc_mgr.git_pull(self.root_path());
+                    if !gi.is_repo {
+                        if accent_button(ui, "Clone Repo", OK).clicked() {
+                            self.proc_mgr.clone_only(
+                                self.root_path(),
+                                self.prefs.git_repo_url.clone(),
+                                self.prefs.git_branch.clone(),
+                            );
+                        }
+                    } else {
+                        if ui.button("Check Updates (git fetch)").clicked() {
+                            self.proc_mgr.refresh_git_and_toolchain(self.root_path(), true);
+                        }
+                        if ui.button("Git Pull").clicked() {
+                            self.proc_mgr.git_pull(self.root_path());
+                        }
+                        let url_trimmed = self.prefs.git_repo_url.trim();
+                        if !url_trimmed.is_empty() && !gi.remote_url.eq_ignore_ascii_case(url_trimmed) {
+                            if accent_button(ui, "Switch Origin URL", WARN).clicked() {
+                                self.proc_mgr.set_remote_url(self.root_path(), self.prefs.git_repo_url.clone());
+                            }
+                        }
                     }
                     let build_label = if gi.is_repo { "Pull & Build from Source" } else { "Clone & Build from Source" };
                     if accent_button(ui, build_label, ACCENT).clicked() {
-                        self.proc_mgr.clone_or_build(self.root_path(), self.prefs.build_models.clone(), true);
+                        self.proc_mgr.clone_or_build(
+                            self.root_path(),
+                            self.prefs.git_repo_url.clone(),
+                            self.prefs.git_branch.clone(),
+                            self.prefs.build_models.clone(),
+                            true,
+                        );
                     }
                     if gi.is_repo && ui.button("Build (No Pull)").clicked() {
-                        self.proc_mgr.clone_or_build(self.root_path(), self.prefs.build_models.clone(), false);
+                        self.proc_mgr.clone_or_build(
+                            self.root_path(),
+                            self.prefs.git_repo_url.clone(),
+                            self.prefs.git_branch.clone(),
+                            self.prefs.build_models.clone(),
+                            false,
+                        );
                     }
                 });
                 if busy && accent_button(ui, "Cancel", ERR).clicked() {
@@ -1019,14 +1192,22 @@ impl BasaltUiApp {
                     let mut changed = false;
                     ui.horizontal(|ui| {
                         ui.label("Basalt folder:");
-                        if ui.add(egui::TextEdit::singleline(&mut self.prefs.basalt_root).desired_width(240.0)).changed() {
-                            changed = true;
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.prefs.basalt_root).desired_width(210.0));
+                        if r.lost_focus() {
+                            let p = self.root_path();
+                            self.apply_new_basalt_root(p);
+                        }
+                        if ui.button("Browse...").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.apply_new_basalt_root(dir);
+                            }
                         }
                     });
                     ui.horizontal(|ui| {
                         ui.label("Server URL:  ");
                         if ui.add(egui::TextEdit::singleline(&mut self.prefs.server_url).desired_width(240.0)).changed() {
                             *self.base_url_shared.lock().unwrap() = self.prefs.server_url.clone();
+                            *self.port_shared.lock().unwrap() = parse_port(&self.prefs.server_url);
                             changed = true;
                         }
                     });
@@ -1271,6 +1452,14 @@ impl eframe::App for BasaltUiApp {
             self.proc_mgr.stop_basalt(self.server_port());
         }
     }
+}
+
+fn parse_port(url: &str) -> u16 {
+    url.rsplit(':')
+        .next()
+        .and_then(|s| s.split('/').next())
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(8080)
 }
 
 fn glass_or_cpu() -> Color32 {
