@@ -205,9 +205,10 @@ impl ProcessManager {
                     })
                     .collect();
 
-                // If the port listener is a python serve.server process (not basalt.exe itself), include it too.
+                // If the port listener is a python serve.server process (not basalt.exe itself),
+                // include it only when at least one basalt.exe process exists so we never attach to Strata or another server.
                 if let Some(pp) = port_pid {
-                    if !instances.iter().any(|i| i.pid == pp) {
+                    if !instances.iter().any(|i| i.pid == pp) && (!instances.is_empty() || cur_managed == pp) {
                         instances.push(ExternalBasaltInfo {
                             pid: pp,
                             mem_kib: 0,
@@ -380,7 +381,7 @@ impl ProcessManager {
             self.managed_running.store(false, Ordering::SeqCst);
             return;
         }
-        // Stop attached external instance + port listener + any remaining orphaned basalt.exe engines
+        // Stop attached external instance + any remaining orphaned basalt.exe engines (never touch non-Basalt port listeners)
         let attached = self.attached_pid.swap(0, Ordering::SeqCst);
         let mut killed_any = false;
         if attached != 0 {
@@ -388,18 +389,21 @@ impl ProcessManager {
             kill_tree(attached);
             killed_any = true;
         }
-        if let Some(ext_pid) = find_pid_on_port(port) {
-            if ext_pid != attached {
-                push_log(
-                    &self.local_logs,
-                    format!("[{ts}] Stopping external Basalt listener on port {port} (PID {ext_pid})..."),
-                    800,
-                );
-                kill_tree(ext_pid);
-                killed_any = true;
+        let basalt_procs = list_basalt_os_processes();
+        if !basalt_procs.is_empty() {
+            if let Some(ext_pid) = find_pid_on_port(port) {
+                if ext_pid != attached {
+                    push_log(
+                        &self.local_logs,
+                        format!("[{ts}] Stopping external Basalt listener on port {port} (PID {ext_pid})..."),
+                        800,
+                    );
+                    kill_tree(ext_pid);
+                    killed_any = true;
+                }
             }
         }
-        for (orphan_pid, _) in list_basalt_os_processes() {
+        for (orphan_pid, _) in basalt_procs {
             if orphan_pid != attached {
                 push_log(&self.local_logs, format!("[{ts}] Cleaning up orphaned basalt.exe (PID {orphan_pid})..."), 800);
                 kill_tree(orphan_pid);

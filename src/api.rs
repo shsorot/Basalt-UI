@@ -107,6 +107,8 @@ pub struct LoadProgress {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct V1Status {
     #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub loaded: bool,
@@ -331,6 +333,16 @@ pub fn spawn_poller(base_url: Arc<Mutex<String>>, state: Arc<Mutex<TelemetryStat
             match status_res {
                 Ok(resp) if resp.status().is_success() => {
                     let parsed_status = resp.json::<V1Status>().ok();
+                    let svc = parsed_status.as_ref().and_then(|s| s.service.as_deref()).unwrap_or("");
+                    if !svc.eq_ignore_ascii_case("basalt") {
+                        let mut st = state.lock().unwrap();
+                        st.online = false;
+                        st.status = None;
+                        st.metrics = None;
+                        st.slots.clear();
+                        thread::sleep(Duration::from_millis(1200));
+                        continue;
+                    }
                     let metrics = client
                         .get(format!("{url}/metrics"))
                         .send()
