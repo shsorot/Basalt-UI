@@ -1,0 +1,99 @@
+name: Release Windows x64
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Read version from Cargo.toml
+        id: meta
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $ver = $line.Matches.Groups[1].Value
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "tag=v$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Detected version: $ver (tag v$ver)"
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test
+
+      - name: Build release binary (Windows x64)
+        shell: pwsh
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package Windows x64 release artifacts
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $dist = "dist"
+          $stage = "$dist\basalt-ui-v$ver-windows-x64"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\basalt-ui.exe" "$stage\basalt-ui.exe"
+          Copy-Item "README.md" "$stage\README.md"
+          $zip = "$dist\basalt-ui-v$ver-windows-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          Copy-Item "target\x86_64-pc-windows-msvc\release\basalt-ui.exe" "$dist\basalt-ui.exe" -Force
+
+          $hZip = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $hExe = (Get-FileHash "$dist\basalt-ui.exe" -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$hZip  basalt-ui-v$ver-windows-x64.zip"
+            "$hExe  basalt-ui.exe"
+          ) | Out-File -FilePath "$dist\SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release (if tag does not exist yet)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists; skipping release creation."
+            exit 0
+          }
+          $notes = @"
+          ## Basalt-UI $tag (Windows x64)
+
+          Ultra-lightweight native Rust (``eframe``/``egui``) desktop companion for [jesdga95/basalt](https://github.com/jesdga95/basalt).
+
+          ### Highlights
+          - **Basalt Web UI Theme & Live Visualizations:** Exact volcanic dark palette (``#0E1114`` / ``#151A1F`` / ``#FF7A3D``), 7-hexagon brand mark, heat-scaled ``tok/s`` readouts, 60-second Decode & Prefill sparklines, and hexagonal Experts tier map (``VRAM`` / ``RAM`` / ``SSD`` + ember RAM-miss outlines).
+          - **Full User Control + Auto-Attach:** Start Basalt in integrated logs or a visible console window (zero hidden watchdogs), auto-attach to already-running or orphaned ``basalt.exe`` instances on launch, switch/preload models (``/v1/load``), unload VRAM (``/v1/unload``), and clean up stray background engines.
+          - **Official or Fork Git Source Builder:** Point to any existing Basalt folder or clone official/fork repos + branches, switch ``origin`` in 1 click, check CUDA 13.x / VS 2022 / Ninja readiness, and build from source with live output.
+          - **Hugging Face Model Browser & Installer:** Search ``.basalt`` packs, resumable streaming downloads with live speed/ETA and automatic SHA-256 verification, plus 1-click ``basalt_config.json`` install.
+          - **Settings Editor & Backups:** Live JSON editor, timestamped snapshots (with optional Hermes/Zed/OpenCode bundle), 1-click restore, and native file export/import.
+
+          ### Platform Support
+          - **Included:** Windows x64 (``basalt-ui-v$ver-windows-x64.zip`` / standalone ``basalt-ui.exe``)
+          - **Planned next:** Windows ARM64, then Linux
+          "@
+          gh release create $tag `
+            "dist\basalt-ui-v$ver-windows-x64.zip" `
+            "dist\basalt-ui.exe" `
+            "dist\SHA256SUMS.txt" `
+            --target "${{ github.sha }}" `
+            --title "Basalt-UI $tag (Windows x64)" `
+            --notes $notes
