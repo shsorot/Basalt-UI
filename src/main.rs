@@ -1601,7 +1601,7 @@ fn build_expert_cells(metrics: Option<&api::MetricsSnapshot>) -> (Option<f32>, O
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Basalt Control")
+            .with_title(concat!("Basalt Control v", env!("CARGO_PKG_VERSION")))
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([920.0, 600.0]),
         ..Default::default()
