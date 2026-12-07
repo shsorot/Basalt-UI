@@ -1,0 +1,16 @@
+# Basalt-UI
+
+Ultra-lightweight native Rust desktop companion for [jesdga95/basalt](https://github.com/jesdga95/basalt) (`eframe` / `egui`, single static executable, zero Electron/WebView overhead).
+
+## Features
+- **Authentic Basalt Visual Language:** Matches Basalt's volcanic dark palette (`#0E1114` / `#151A1F` / `#FF7A3D` ember accent), 7-hexagon brand mark, heat-scaled live `tok/s` readouts, 60-second area sparklines for Decode & Prefill, and the hexagonal **Experts** tier map (`VRAM` / `RAM` / `SSD` + ember RAM-miss outlines).
+- **Full User-Controlled Lifecycle (No Hidden Watchdogs):** Start Basalt in integrated log mode or a visible console window, switch/preload models on demand (`/v1/load`), unload VRAM (`/v1/unload`), and cleanly stop the entire process tree — plus optional *Stop Basalt when closing window*.
+- **Build & Git from Source:** Inspect branch/HEAD/behind-origin status, run `git fetch` / `git pull`, verify CUDA 13.x `nvcc`, VS 2022 Build Tools & Ninja, choose `-DBASALT_MODELS` (`qwen4exp;qwen35moe`, `all`, or custom), and stream live CMake/Ninja build output with cancel support.
+- **Hugging Face Model Browser & Installer:** Search Hugging Face for `.basalt` packs, inspect exact file sizes and LFS SHA-256 hashes, download with HTTP range resume + live speed/ETA + automatic SHA-256 verification, and install directly into `basalt_config.json`.
+- **Settings Editor & Backups:** Edit `basalt_config.json` with validation, save timestamped snapshots (optionally bundling Hermes + Zed + OpenCode configs), one-click restore, and native file export/import.
+
+## Build from Source (Windows x64)
+```powershell
+cargo build --release
+.\target\release\basalt-ui.exe
+```
