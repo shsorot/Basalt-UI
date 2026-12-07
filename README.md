@@ -9,6 +9,11 @@ Ultra-lightweight native Rust desktop companion for [jesdga95/basalt](https://gi
 - **Hugging Face Model Browser & Installer:** Search Hugging Face for `.basalt` packs, inspect exact file sizes and LFS SHA-256 hashes, download with HTTP range resume + live speed/ETA + automatic SHA-256 verification, and install directly into `basalt_config.json`.
 - **Settings Editor & Backups:** Edit `basalt_config.json` with validation, save timestamped snapshots (optionally bundling Hermes + Zed + OpenCode configs), one-click restore, and native file export/import.
 
+## Download (Windows x64)
+Download the latest standalone `basalt-ui-v1.0.0-windows-x64.zip` (or `basalt-ui.exe`) from [GitHub Releases](https://github.com/shsorot/Basalt-UI/releases).
+
+> **Platform roadmap:** Windows x64 is supported in `v1.0.0`. Windows ARM64 and Linux builds are planned for upcoming releases.
+
 ## Build from Source (Windows x64)
 ```powershell
 cargo build --release

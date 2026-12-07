@@ -111,7 +111,7 @@ impl HfManager {
             *err_arc.lock().unwrap() = None;
             let client = reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(25))
-                .user_agent("Basalt-UI/0.1")
+                .user_agent(concat!("Basalt-UI/", env!("CARGO_PKG_VERSION")))
                 .build();
 
             let res = match client {
@@ -161,7 +161,7 @@ impl HfManager {
         thread::spawn(move || {
             let client = reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(25))
-                .user_agent("Basalt-UI/0.1")
+                .user_agent(concat!("Basalt-UI/", env!("CARGO_PKG_VERSION")))
                 .build();
 
             let url = format!("https://huggingface.co/api/models/{repo_id}?blobs=true");
@@ -274,7 +274,7 @@ fn download_file_worker(
     let client = reqwest::blocking::Client::builder()
         .timeout(None)
         .connect_timeout(Duration::from_secs(30))
-        .user_agent("Basalt-UI/0.1")
+        .user_agent(concat!("Basalt-UI/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
 
