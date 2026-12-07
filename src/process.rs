@@ -1,0 +1,575 @@
+use chrono::Local;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc, Mutex,
+};
+use std::thread;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+#[derive(Debug, Clone, Default)]
+pub struct GitInfo {
+    pub is_repo: bool,
+    pub branch: String,
+    pub commit: String,
+    pub subject: String,
+    pub behind: Option<usize>,
+    pub dirty: bool,
+    pub binary_version: String,
+    pub cuda13_path: Option<String>,
+    pub vs2022_vcvars: Option<String>,
+    pub ninja_path: Option<String>,
+}
+
+pub struct ProcessManager {
+    pub managed_pid: Arc<AtomicU32>,
+    pub managed_running: Arc<AtomicBool>,
+    pub local_logs: Arc<Mutex<VecDeque<String>>>,
+
+    pub build_running: Arc<AtomicBool>,
+    pub build_pid: Arc<AtomicU32>,
+    pub build_logs: Arc<Mutex<VecDeque<String>>>,
+    pub build_status: Arc<Mutex<String>>,
+
+    pub git_info: Arc<Mutex<GitInfo>>,
+}
+
+impl Default for ProcessManager {
+    fn default() -> Self {
+        Self {
+            managed_pid: Arc::new(AtomicU32::new(0)),
+            managed_running: Arc::new(AtomicBool::new(false)),
+            local_logs: Arc::new(Mutex::new(VecDeque::with_capacity(800))),
+            build_running: Arc::new(AtomicBool::new(false)),
+            build_pid: Arc::new(AtomicU32::new(0)),
+            build_logs: Arc::new(Mutex::new(VecDeque::with_capacity(1500))),
+            build_status: Arc::new(Mutex::new("Idle".to_string())),
+            git_info: Arc::new(Mutex::new(GitInfo::default())),
+        }
+    }
+}
+
+fn push_log(buf: &Arc<Mutex<VecDeque<String>>>, line: String, cap: usize) {
+    let mut g = buf.lock().unwrap();
+    if g.len() >= cap {
+        g.pop_front();
+    }
+    g.push_back(line);
+}
+
+fn pipe_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    buf: Arc<Mutex<VecDeque<String>>>,
+    prefix: &'static str,
+    cap: usize,
+) {
+    thread::spawn(move || {
+        let br = BufReader::new(reader);
+        for line in br.lines().map_while(Result::ok) {
+            let ts = Local::now().format("%H:%M:%S");
+            push_log(&buf, format!("[{ts}]{prefix} {line}"), cap);
+        }
+    });
+}
+
+fn kill_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+    }
+}
+
+/// Find PID listening on TCP port (used if user stops an externally-started Basalt server).
+pub fn find_pid_on_port(port: u16) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("netstat");
+        cmd.args(["-ano", "-p", "TCP"]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = cmd.output().ok()?;
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let needle = format!(":{port}");
+        for line in txt.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("LISTENING") && parts[1].ends_with(&needle) {
+                if let Ok(pid) = parts[4].parse::<u32>() {
+                    if pid > 0 {
+                        return Some(pid);
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        None
+    }
+}
+
+impl ProcessManager {
+    pub fn start_basalt(&self, root: &Path, config_path: &Path, open_visible_console: bool) -> Result<(), String> {
+        if self.managed_running.load(Ordering::SeqCst) {
+            return Err("Basalt is already running (managed by this UI).".into());
+        }
+        let exe = root.join("bin").join(if cfg!(windows) { "basalt.exe" } else { "basalt" });
+        if !exe.exists() {
+            return Err(format!("Basalt binary not found at {}", exe.display()));
+        }
+        let py = root.join(".venv").join("Scripts").join("python.exe");
+
+        // Ensure standard cache/profile dirs exist
+        let _ = std::fs::create_dir_all(root.join("profiles"));
+        let _ = std::fs::create_dir_all(root.join("cache"));
+
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(root)
+            .arg("serve")
+            .arg("--config")
+            .arg(config_path);
+        if py.exists() {
+            cmd.arg("--python").arg(&py);
+        }
+
+        let ts = Local::now().format("%H:%M:%S");
+        push_log(
+            &self.local_logs,
+            format!(
+                "[{ts}] Starting Basalt ({}) -> {}",
+                if open_visible_console { "visible console" } else { "integrated logs" },
+                config_path.display()
+            ),
+            800,
+        );
+
+        let mut child: Child = if open_visible_console {
+            #[cfg(windows)]
+            {
+                cmd.creation_flags(CREATE_NEW_CONSOLE);
+            }
+            cmd.spawn().map_err(|e| format!("Failed to launch Basalt: {e}"))?
+        } else {
+            #[cfg(windows)]
+            {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut c = cmd.spawn().map_err(|e| format!("Failed to launch Basalt: {e}"))?;
+            if let Some(out) = c.stdout.take() {
+                pipe_reader(out, self.local_logs.clone(), "", 800);
+            }
+            if let Some(err) = c.stderr.take() {
+                pipe_reader(err, self.local_logs.clone(), " [err]", 800);
+            }
+            c
+        };
+
+        let pid = child.id();
+        self.managed_pid.store(pid, Ordering::SeqCst);
+        self.managed_running.store(true, Ordering::SeqCst);
+
+        let managed_pid = self.managed_pid.clone();
+        let managed_running = self.managed_running.clone();
+        let logs = self.local_logs.clone();
+        thread::spawn(move || {
+            let status = child.wait();
+            let ts = Local::now().format("%H:%M:%S");
+            match status {
+                Ok(s) => push_log(&logs, format!("[{ts}] Basalt exited (code: {:?})", s.code()), 800),
+                Err(e) => push_log(&logs, format!("[{ts}] Basalt wait error: {e}"), 800),
+            }
+            managed_pid.store(0, Ordering::SeqCst);
+            managed_running.store(false, Ordering::SeqCst);
+        });
+
+        Ok(())
+    }
+
+    pub fn stop_basalt(&self, port: u16) {
+        let pid = self.managed_pid.swap(0, Ordering::SeqCst);
+        let ts = Local::now().format("%H:%M:%S");
+        if pid != 0 {
+            push_log(&self.local_logs, format!("[{ts}] Stopping Basalt process tree (PID {pid})..."), 800);
+            kill_tree(pid);
+            self.managed_running.store(false, Ordering::SeqCst);
+            return;
+        }
+        // Fallback: if Basalt was started outside this UI on the configured port, stop that process tree.
+        if let Some(ext_pid) = find_pid_on_port(port) {
+            push_log(
+                &self.local_logs,
+                format!("[{ts}] Stopping external Basalt listener on port {port} (PID {ext_pid})..."),
+                800,
+            );
+            kill_tree(ext_pid);
+        } else {
+            push_log(&self.local_logs, format!("[{ts}] No running Basalt process found."), 800);
+        }
+    }
+
+    pub fn refresh_git_and_toolchain(&self, root: PathBuf, do_fetch: bool) {
+        let info_arc = self.git_info.clone();
+        let logs = self.build_logs.clone();
+        let status = self.build_status.clone();
+        thread::spawn(move || {
+            if do_fetch {
+                *status.lock().unwrap() = "Fetching origin...".to_string();
+                let _ = run_cmd_capture(&root, "git", &["-c", "http.sslBackend=openssl", "fetch", "origin"]);
+            }
+
+            let mut gi = GitInfo::default();
+            gi.is_repo = root.join(".git").exists();
+            if gi.is_repo {
+                gi.branch = run_cmd_capture(&root, "git", &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                gi.commit = run_cmd_capture(&root, "git", &["rev-parse", "--short", "HEAD"])
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                gi.subject = run_cmd_capture(&root, "git", &["log", "-1", "--pretty=%s"])
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                gi.dirty = !run_cmd_capture(&root, "git", &["status", "--porcelain"])
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty();
+                if let Some(cnt) = run_cmd_capture(&root, "git", &["rev-list", "--count", "HEAD..@{u}"]) {
+                    gi.behind = cnt.trim().parse::<usize>().ok();
+                }
+            }
+
+            let exe = root.join("bin").join(if cfg!(windows) { "basalt.exe" } else { "basalt" });
+            if exe.exists() {
+                gi.binary_version = run_cmd_capture(&root, &exe.to_string_lossy(), &["--version"])
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+            }
+
+            gi.cuda13_path = detect_cuda13_root().map(|p| p.display().to_string());
+            gi.vs2022_vcvars = detect_vcvars64().map(|p| p.display().to_string());
+            gi.ninja_path = detect_ninja().map(|p| p.display().to_string());
+
+            if do_fetch {
+                let ts = Local::now().format("%H:%M:%S");
+                push_log(
+                    &logs,
+                    format!(
+                        "[{ts}] Git fetch complete: {} @ {} (behind: {})",
+                        gi.branch,
+                        gi.commit,
+                        gi.behind.map(|n| n.to_string()).unwrap_or_else(|| "?".into())
+                    ),
+                    1500,
+                );
+                *status.lock().unwrap() = "Ready".to_string();
+            }
+
+            *info_arc.lock().unwrap() = gi;
+        });
+    }
+
+    pub fn git_pull(&self, root: PathBuf) {
+        if self.build_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let running = self.build_running.clone();
+        let pid_arc = self.build_pid.clone();
+        let logs = self.build_logs.clone();
+        let status = self.build_status.clone();
+        let info_arc = self.git_info.clone();
+
+        thread::spawn(move || {
+            *status.lock().unwrap() = "Running git pull...".to_string();
+            let ts = Local::now().format("%H:%M:%S");
+            push_log(&logs, format!("[{ts}] === git pull --ff-only ==="), 1500);
+
+            let res = spawn_and_stream(
+                &root,
+                "git",
+                &["-c", "http.sslBackend=openssl", "pull", "--ff-only"],
+                &pid_arc,
+                &logs,
+            );
+            *status.lock().unwrap() = match res {
+                Ok(0) => "Git pull succeeded".to_string(),
+                Ok(c) => format!("Git pull exited with code {c}"),
+                Err(e) => format!("Git pull failed: {e}"),
+            };
+
+            // Refresh git info
+            let mut gi = info_arc.lock().unwrap().clone();
+            if let Some(c) = run_cmd_capture(&root, "git", &["rev-parse", "--short", "HEAD"]) {
+                gi.commit = c.trim().to_string();
+            }
+            if let Some(s) = run_cmd_capture(&root, "git", &["log", "-1", "--pretty=%s"]) {
+                gi.subject = s.trim().to_string();
+            }
+            if let Some(b) = run_cmd_capture(&root, "git", &["rev-list", "--count", "HEAD..@{u}"]) {
+                gi.behind = b.trim().parse::<usize>().ok();
+            }
+            *info_arc.lock().unwrap() = gi;
+
+            pid_arc.store(0, Ordering::SeqCst);
+            running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn clone_or_build(&self, root: PathBuf, models_arg: String, do_pull_first: bool) {
+        if self.build_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let running = self.build_running.clone();
+        let pid_arc = self.build_pid.clone();
+        let logs = self.build_logs.clone();
+        let status = self.build_status.clone();
+        let info_arc = self.git_info.clone();
+
+        thread::spawn(move || {
+            let ts = Local::now().format("%H:%M:%S");
+            if !root.join(".git").exists() {
+                *status.lock().unwrap() = "Cloning jesdga95/basalt...".to_string();
+                push_log(&logs, format!("[{ts}] Cloning https://github.com/jesdga95/basalt.git into {}...", root.display()), 1500);
+                let parent = root.parent().unwrap_or_else(|| Path::new("."));
+                let _ = std::fs::create_dir_all(parent);
+                let clone_res = spawn_and_stream(
+                    parent,
+                    "git",
+                    &[
+                        "-c",
+                        "http.sslBackend=openssl",
+                        "clone",
+                        "https://github.com/jesdga95/basalt.git",
+                        &root.to_string_lossy(),
+                    ],
+                    &pid_arc,
+                    &logs,
+                );
+                if !matches!(clone_res, Ok(0)) {
+                    *status.lock().unwrap() = "Clone failed (see build console)".to_string();
+                    pid_arc.store(0, Ordering::SeqCst);
+                    running.store(false, Ordering::SeqCst);
+                    return;
+                }
+            } else if do_pull_first {
+                *status.lock().unwrap() = "Pulling latest source...".to_string();
+                push_log(&logs, format!("[{ts}] === Step 1: git pull --ff-only ==="), 1500);
+                let pull_res = spawn_and_stream(
+                    &root,
+                    "git",
+                    &["-c", "http.sslBackend=openssl", "pull", "--ff-only"],
+                    &pid_arc,
+                    &logs,
+                );
+                if !matches!(pull_res, Ok(0)) {
+                    *status.lock().unwrap() = "git pull failed".to_string();
+                    pid_arc.store(0, Ordering::SeqCst);
+                    running.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+
+            let cuda13 = match detect_cuda13_root() {
+                Some(p) => p,
+                None => {
+                    push_log(
+                        &logs,
+                        "ERROR: CUDA 13.x nvcc.exe not found under C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.*".to_string(),
+                        1500,
+                    );
+                    push_log(
+                        &logs,
+                        "Install CUDA 13.x Toolkit (compiler + headers) from https://developer.nvidia.com/cuda-downloads, then retry.".to_string(),
+                        1500,
+                    );
+                    *status.lock().unwrap() = "Missing CUDA 13.x nvcc.exe".to_string();
+                    pid_arc.store(0, Ordering::SeqCst);
+                    running.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+
+            let vcvars = match detect_vcvars64() {
+                Some(p) => p,
+                None => {
+                    push_log(&logs, "ERROR: Visual Studio 2022 vcvars64.bat not found.".to_string(), 1500);
+                    *status.lock().unwrap() = "Missing VS 2022 Build Tools".to_string();
+                    pid_arc.store(0, Ordering::SeqCst);
+                    running.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+
+            let ninja_dir = detect_ninja()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+            *status.lock().unwrap() = format!("Building Basalt ({models_arg})...");
+            push_log(
+                &logs,
+                format!("=== Building Basalt (-DBASALT_MODELS={models_arg}) with {} ===", cuda13.display()),
+                1500,
+            );
+
+            let path_prepend = match ninja_dir {
+                Some(nd) => format!("set \"PATH={};{}\\bin;%PATH%\"", nd.display(), cuda13.display()),
+                None => format!("set \"PATH={}\\bin;%PATH%\"", cuda13.display()),
+            };
+
+            let cmd_line = format!(
+                "call \"{}\" >nul && {} && set \"CUDA_PATH={}\" && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \"-DBASALT_MODELS={}\" -DCUDAToolkit_ROOT=\"{}\" -DCMAKE_CUDA_COMPILER=\"{}\\bin\\nvcc.exe\" && cmake --build build",
+                vcvars.display(),
+                path_prepend,
+                cuda13.display(),
+                models_arg,
+                cuda13.display(),
+                cuda13.display()
+            );
+
+            let build_res = spawn_and_stream(&root, "cmd", &["/C", &cmd_line], &pid_arc, &logs);
+            match build_res {
+                Ok(0) => {
+                    // Copy CUDA 13 runtime DLLs beside bin\basalt.exe
+                    for dll in ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"] {
+                        for sub in ["bin\\x64", "bin"] {
+                            let src = cuda13.join(sub).join(dll);
+                            if src.exists() {
+                                let _ = std::fs::copy(&src, root.join("bin").join(dll));
+                                break;
+                            }
+                        }
+                    }
+                    let ver = run_cmd_capture(&root, &root.join("bin").join("basalt.exe").to_string_lossy(), &["--version"])
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    push_log(&logs, format!("=== Build succeeded! basalt --version => {ver} ==="), 1500);
+                    *status.lock().unwrap() = format!("Build succeeded ({ver})");
+                    info_arc.lock().unwrap().binary_version = ver;
+                }
+                Ok(c) => {
+                    push_log(&logs, format!("=== Build failed (exit code {c}) ==="), 1500);
+                    *status.lock().unwrap() = format!("Build failed (exit {c})");
+                }
+                Err(e) => {
+                    push_log(&logs, format!("=== Build launch error: {e} ==="), 1500);
+                    *status.lock().unwrap() = format!("Build error: {e}");
+                }
+            }
+
+            pid_arc.store(0, Ordering::SeqCst);
+            running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn cancel_build(&self) {
+        let pid = self.build_pid.swap(0, Ordering::SeqCst);
+        if pid != 0 {
+            kill_tree(pid);
+            push_log(&self.build_logs, "=== Cancelled by user ===".to_string(), 1500);
+            *self.build_status.lock().unwrap() = "Cancelled".to_string();
+            self.build_running.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn run_cmd_capture(cwd: &Path, program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(cwd).args(args);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        None
+    }
+}
+
+fn spawn_and_stream(
+    cwd: &Path,
+    program: &str,
+    args: &[&str],
+    pid_arc: &Arc<AtomicU32>,
+    logs: &Arc<Mutex<VecDeque<String>>>,
+) -> Result<i32, String> {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(cwd)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    pid_arc.store(child.id(), Ordering::SeqCst);
+
+    if let Some(out) = child.stdout.take() {
+        pipe_reader(out, logs.clone(), "", 1500);
+    }
+    if let Some(err) = child.stderr.take() {
+        pipe_reader(err, logs.clone(), "", 1500);
+    }
+    let st = child.wait().map_err(|e| e.to_string())?;
+    Ok(st.code().unwrap_or(-1))
+}
+
+pub fn detect_cuda13_root() -> Option<PathBuf> {
+    let base = Path::new(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
+    let entries = std::fs::read_dir(base).ok()?;
+    let mut best: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("v13.") {
+            let p = entry.path();
+            if p.join("bin").join("nvcc.exe").exists() {
+                if best.as_ref().map(|b| p > *b).unwrap_or(true) {
+                    best = Some(p);
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn detect_vcvars64() -> Option<PathBuf> {
+    let candidates = [
+        r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+        r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
+        r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
+        r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
+    ];
+    candidates.iter().map(PathBuf::from).find(|p| p.exists())
+}
+
+pub fn detect_ninja() -> Option<PathBuf> {
+    let candidates = [
+        r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe",
+        r"C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe",
+        r"C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe",
+    ];
+    candidates.iter().map(PathBuf::from).find(|p| p.exists())
+}
