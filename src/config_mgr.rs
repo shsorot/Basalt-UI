@@ -4,6 +4,16 @@ use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const OFFICIAL_BASALT_REPO: &str = "https://github.com/jesdga95/basalt.git";
+
+fn default_git_repo_url() -> String {
+    OFFICIAL_BASALT_REPO.to_string()
+}
+
+fn default_git_branch() -> String {
+    "main".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiPrefs {
     pub basalt_root: String,
@@ -12,6 +22,10 @@ pub struct UiPrefs {
     pub stop_on_exit: bool,
     pub hf_token: String,
     pub build_models: String,
+    #[serde(default = "default_git_repo_url")]
+    pub git_repo_url: String,
+    #[serde(default = "default_git_branch")]
+    pub git_branch: String,
 }
 
 impl Default for UiPrefs {
@@ -24,6 +38,8 @@ impl Default for UiPrefs {
             stop_on_exit: true,
             hf_token: String::new(),
             build_models: "qwen4exp;qwen35moe".to_string(),
+            git_repo_url: default_git_repo_url(),
+            git_branch: default_git_branch(),
         }
     }
 }
