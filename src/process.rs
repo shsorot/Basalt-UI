@@ -1,5 +1,5 @@
 use chrono::Local;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -38,12 +38,20 @@ pub struct ExternalBasaltInfo {
     pub mem_kib: u64,
     pub is_port_listener: bool,
     pub is_managed: bool,
+    pub is_attached_tree: bool,
+}
+
+impl ExternalBasaltInfo {
+    pub fn is_orphan(&self) -> bool {
+        !self.is_managed && !self.is_attached_tree
+    }
 }
 
 pub struct ProcessManager {
     pub managed_pid: Arc<AtomicU32>,
     pub managed_running: Arc<AtomicBool>,
     pub attached_pid: Arc<AtomicU32>,
+    pub service_verified: Arc<AtomicBool>,
     pub detected_instances: Arc<Mutex<Vec<ExternalBasaltInfo>>>,
     pub local_logs: Arc<Mutex<VecDeque<String>>>,
 
@@ -61,6 +69,7 @@ impl Default for ProcessManager {
             managed_pid: Arc::new(AtomicU32::new(0)),
             managed_running: Arc::new(AtomicBool::new(false)),
             attached_pid: Arc::new(AtomicU32::new(0)),
+            service_verified: Arc::new(AtomicBool::new(false)),
             detected_instances: Arc::new(Mutex::new(Vec::new())),
             local_logs: Arc::new(Mutex::new(VecDeque::with_capacity(800))),
             build_running: Arc::new(AtomicBool::new(false)),
@@ -141,49 +150,139 @@ pub fn find_pid_on_port(port: u16) -> Option<u32> {
     }
 }
 
-/// Parse `tasklist /FI "IMAGENAME eq basalt.exe" /FO CSV /NH` output into (pid, mem_kib).
-pub fn list_basalt_os_processes() -> Vec<(u32, u64)> {
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+    fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+    fn CloseHandle(h_object: isize) -> i32;
+    fn K32GetProcessMemoryInfo(h_process: isize, ppsmem_counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+}
+
+#[cfg(windows)]
+fn process_mem_kib(pid: u32) -> u64 {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h == 0 {
+            return 0;
+        }
+        let mut pmc: ProcessMemoryCounters = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        let ok = K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb);
+        CloseHandle(h);
+        if ok != 0 {
+            (pmc.working_set_size / 1024) as u64
+        } else {
+            0
+        }
+    }
+}
+
+pub fn snapshot_os_processes() -> (HashMap<u32, u32>, Vec<(u32, u32, String)>) {
+    let mut parents = HashMap::new();
+    let mut entries = Vec::new();
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("tasklist");
-        cmd.args(["/FI", "IMAGENAME eq basalt.exe", "/FO", "CSV", "/NH"]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let Ok(out) = cmd.output() else {
-            return Vec::new();
-        };
-        let txt = String::from_utf8_lossy(&out.stdout);
-        let mut res = Vec::new();
-        for line in txt.lines() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with('"') {
-                continue;
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const INVALID_HANDLE_VALUE: isize = -1;
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE || snap == 0 {
+                return (parents, entries);
             }
-            // CSV format: "basalt.exe","12345","Console","1","123,456 K"
-            let fields: Vec<&str> = trimmed
-                .trim_matches('"')
-                .split("\",\"")
-                .collect();
-            if fields.len() >= 5 && fields[0].eq_ignore_ascii_case("basalt.exe") {
-                if let Ok(pid) = fields[1].trim().parse::<u32>() {
-                    let mem_digits: String = fields[4].chars().filter(|c| c.is_ascii_digit()).collect();
-                    let mem_kib = mem_digits.parse::<u64>().unwrap_or(0);
-                    res.push((pid, mem_kib));
+            let mut pe: ProcessEntry32W = std::mem::zeroed();
+            pe.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    let end = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(pe.sz_exe_file.len());
+                    let name = String::from_utf16_lossy(&pe.sz_exe_file[..end]);
+                    parents.insert(pe.th32_process_id, pe.th32_parent_process_id);
+                    entries.push((pe.th32_process_id, pe.th32_parent_process_id, name));
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
                 }
             }
+            CloseHandle(snap);
         }
-        res
     }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
+    (parents, entries)
+}
+
+pub fn is_descendant_of(pid: u32, root_pid: u32, parents: &HashMap<u32, u32>) -> bool {
+    if root_pid == 0 || pid == 0 {
+        return false;
     }
+    let mut cur = pid;
+    for _ in 0..16 {
+        if cur == root_pid {
+            return true;
+        }
+        match parents.get(&cur) {
+            Some(&pp) if pp != 0 && pp != cur => cur = pp,
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Discovers running `basalt.exe` processes via native Windows Toolhelp32 snapshot.
+pub fn list_basalt_os_processes() -> Vec<(u32, u64)> {
+    let (_parents, entries) = snapshot_os_processes();
+    let mut res = Vec::new();
+    for (pid, _ppid, img) in entries {
+        if img.eq_ignore_ascii_case("basalt.exe") {
+            #[cfg(windows)]
+            let mem_kib = process_mem_kib(pid);
+            #[cfg(not(windows))]
+            let mem_kib = 0;
+            res.push((pid, mem_kib));
+        }
+    }
+    res
 }
 
 impl ProcessManager {
     /// Background scanner that discovers running/orphaned basalt.exe instances and auto-attaches on launch.
+    /// Uses process-tree ancestry so child `python.exe` and GPU worker `basalt.exe` processes are recognized
+    /// as part of the active Managed/Attached tree and NEVER flagged or killed as orphans.
+    /// Only treats the port listener as Basalt when `service_verified` is true (`"service": "basalt"`).
     pub fn spawn_instance_scanner(&self, port_shared: Arc<Mutex<u16>>) {
         let managed_pid = self.managed_pid.clone();
         let attached_pid = self.attached_pid.clone();
+        let service_verified = self.service_verified.clone();
         let detected = self.detected_instances.clone();
         let logs = self.local_logs.clone();
 
@@ -191,29 +290,44 @@ impl ProcessManager {
             let mut announced_attach: u32 = 0;
             loop {
                 let port = *port_shared.lock().unwrap();
-                let port_pid = find_pid_on_port(port);
+                let is_verified_basalt = service_verified.load(Ordering::SeqCst);
+                let port_pid = if is_verified_basalt {
+                    find_pid_on_port(port)
+                } else {
+                    None
+                };
                 let cur_managed = managed_pid.load(Ordering::SeqCst);
-                let raw_procs = list_basalt_os_processes();
+                let (parents, all_procs) = snapshot_os_processes();
 
-                let mut instances: Vec<ExternalBasaltInfo> = raw_procs
-                    .into_iter()
-                    .map(|(pid, mem_kib)| ExternalBasaltInfo {
-                        pid,
-                        mem_kib,
-                        is_port_listener: port_pid == Some(pid),
-                        is_managed: cur_managed != 0 && pid == cur_managed,
-                    })
-                    .collect();
+                let mut instances: Vec<ExternalBasaltInfo> = Vec::new();
+                for (pid, _ppid, img) in &all_procs {
+                    if img.eq_ignore_ascii_case("basalt.exe") {
+                        #[cfg(windows)]
+                        let mem_kib = process_mem_kib(*pid);
+                        #[cfg(not(windows))]
+                        let mem_kib = 0;
+                        instances.push(ExternalBasaltInfo {
+                            pid: *pid,
+                            mem_kib,
+                            is_port_listener: port_pid == Some(*pid),
+                            is_managed: is_descendant_of(*pid, cur_managed, &parents),
+                            is_attached_tree: false,
+                        });
+                    }
+                }
 
-                // If the port listener is a python serve.server process (not basalt.exe itself),
-                // include it only when at least one basalt.exe process exists so we never attach to Strata or another server.
                 if let Some(pp) = port_pid {
-                    if !instances.iter().any(|i| i.pid == pp) && (!instances.is_empty() || cur_managed == pp) {
+                    if !instances.iter().any(|i| i.pid == pp) {
+                        #[cfg(windows)]
+                        let mem_kib = process_mem_kib(pp);
+                        #[cfg(not(windows))]
+                        let mem_kib = 0;
                         instances.push(ExternalBasaltInfo {
                             pid: pp,
-                            mem_kib: 0,
+                            mem_kib,
                             is_port_listener: true,
-                            is_managed: cur_managed != 0 && pp == cur_managed,
+                            is_managed: is_descendant_of(pp, cur_managed, &parents),
+                            is_attached_tree: false,
                         });
                     }
                 }
@@ -222,8 +336,9 @@ impl ProcessManager {
                 if cur_managed == 0 {
                     let prev = attached_pid.load(Ordering::SeqCst);
                     let still_alive = prev != 0 && instances.iter().any(|i| i.pid == prev);
-                    if !still_alive {
-                        // Prefer the port listener, else the largest basalt.exe (typically the GPU engine)
+                    let active_attach = if still_alive {
+                        prev
+                    } else {
                         let candidate = instances
                             .iter()
                             .find(|i| i.is_port_listener)
@@ -241,6 +356,24 @@ impl ProcessManager {
                             );
                         } else if candidate == 0 {
                             announced_attach = 0;
+                        }
+                        candidate
+                    };
+
+                    // Walk up to the top-most Basalt ancestor (e.g., basalt.exe -> python.exe -> basalt.exe worker)
+                    let mut attach_root = active_attach;
+                    while let Some(&pp) = parents.get(&attach_root) {
+                        if pp != 0 && pp != attach_root && instances.iter().any(|i| i.pid == pp) {
+                            attach_root = pp;
+                        } else {
+                            break;
+                        }
+                    }
+                    if attach_root != 0 {
+                        for inst in &mut instances {
+                            if is_descendant_of(inst.pid, attach_root, &parents) {
+                                inst.is_attached_tree = true;
+                            }
                         }
                     }
                 } else {
@@ -274,13 +407,12 @@ impl ProcessManager {
     }
 
     pub fn kill_all_orphans(&self) {
-        let cur_managed = self.managed_pid.load(Ordering::SeqCst);
         let pids: Vec<u32> = self
             .detected_instances
             .lock()
             .unwrap()
             .iter()
-            .filter(|i| !i.is_managed && i.pid != cur_managed)
+            .filter(|i| i.is_orphan())
             .map(|i| i.pid)
             .collect();
         let ts = Local::now().format("%H:%M:%S");
@@ -292,7 +424,6 @@ impl ProcessManager {
         for pid in pids {
             kill_tree(pid);
         }
-        self.attached_pid.store(0, Ordering::SeqCst);
     }
 
     pub fn start_basalt(&self, root: &Path, config_path: &Path, open_visible_console: bool) -> Result<(), String> {
@@ -390,12 +521,12 @@ impl ProcessManager {
             killed_any = true;
         }
         let basalt_procs = list_basalt_os_processes();
-        if !basalt_procs.is_empty() {
+        if self.service_verified.load(Ordering::SeqCst) {
             if let Some(ext_pid) = find_pid_on_port(port) {
                 if ext_pid != attached {
                     push_log(
                         &self.local_logs,
-                        format!("[{ts}] Stopping external Basalt listener on port {port} (PID {ext_pid})..."),
+                        format!("[{ts}] Stopping verified Basalt listener on port {port} (PID {ext_pid})..."),
                         800,
                     );
                     kill_tree(ext_pid);
@@ -880,4 +1011,25 @@ pub fn detect_ninja() -> Option<PathBuf> {
         r"C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe",
     ];
     candidates.iter().map(PathBuf::from).find(|p| p.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_tree_descendant_prevents_false_orphans() {
+        // basalt.exe (1000) -> python.exe (2000) -> basalt.exe worker (3000); stray orphan (9999)
+        let mut parents = HashMap::new();
+        parents.insert(1000, 500);
+        parents.insert(2000, 1000);
+        parents.insert(3000, 2000);
+        parents.insert(9999, 123);
+
+        assert!(is_descendant_of(1000, 1000, &parents));
+        assert!(is_descendant_of(2000, 1000, &parents));
+        assert!(is_descendant_of(3000, 1000, &parents));
+        assert!(!is_descendant_of(9999, 1000, &parents));
+        assert!(!is_descendant_of(3000, 0, &parents));
+    }
 }

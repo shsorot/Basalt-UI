@@ -86,9 +86,8 @@ impl BasaltUiApp {
         let base_url_shared = Arc::new(Mutex::new(prefs.server_url.clone()));
         let port_shared = Arc::new(Mutex::new(initial_port));
         let telemetry = Arc::new(Mutex::new(TelemetryState::default()));
-        spawn_poller(base_url_shared.clone(), telemetry.clone());
-
         let proc_mgr = ProcessManager::default();
+        spawn_poller(base_url_shared.clone(), telemetry.clone(), proc_mgr.service_verified.clone());
         proc_mgr.spawn_instance_scanner(port_shared.clone());
         let root = PathBuf::from(&prefs.basalt_root);
         proc_mgr.refresh_git_and_toolchain(root.clone(), false);
@@ -617,7 +616,7 @@ impl BasaltUiApp {
             // Detected / Orphaned Basalt OS processes (allows attaching or killing stray background engines)
             let instances = self.proc_mgr.detected_instances.lock().unwrap().clone();
             let attached_pid = self.proc_mgr.attached_pid.load(Ordering::SeqCst);
-            let orphan_count = instances.iter().filter(|i| !i.is_managed).count();
+            let orphan_count = instances.iter().filter(|i| i.is_orphan()).count();
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -629,13 +628,13 @@ impl BasaltUiApp {
                     );
                     if orphan_count > 0 {
                         ui.label(
-                            RichText::new(format!("{orphan_count} external/orphaned"))
+                            RichText::new(format!("{orphan_count} orphaned"))
                                 .monospace()
                                 .size(11.0)
                                 .color(WARN),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if accent_button(ui, "Kill All External / Orphans", ERR).clicked() {
+                            if accent_button(ui, "Kill All Orphans", ERR).clicked() {
                                 self.proc_mgr.kill_all_orphans();
                             }
                         });
@@ -647,13 +646,11 @@ impl BasaltUiApp {
                 } else {
                     for inst in &instances {
                         let role = if inst.is_managed {
-                            ("Managed by UI", OK)
-                        } else if inst.pid == attached_pid {
-                            ("Attached (External)", WARN)
-                        } else if inst.is_port_listener {
-                            ("Port Listener (External)", WARN)
+                            (if inst.is_port_listener { "Managed (Server)" } else { "Managed (Engine)" }, OK)
+                        } else if inst.is_attached_tree {
+                            (if inst.pid == attached_pid { "Attached (Server)" } else { "Attached (Engine)" }, WARN)
                         } else {
-                            ("Orphan / Worker", ACCENT)
+                            ("Orphan", ACCENT)
                         };
                         let ram_str = if inst.mem_kib > 0 {
                             format!("{:.2} GiB RAM", inst.mem_kib as f64 / (1024.0 * 1024.0))
@@ -668,7 +665,7 @@ impl BasaltUiApp {
                                 if ui.small_button(RichText::new("Kill").color(ERR)).clicked() {
                                     self.proc_mgr.kill_specific_pid(inst.pid);
                                 }
-                                if !inst.is_managed && inst.pid != attached_pid {
+                                if inst.is_orphan() {
                                     if ui.small_button("Attach").clicked() {
                                         self.proc_mgr.attach_to_pid(inst.pid);
                                     }

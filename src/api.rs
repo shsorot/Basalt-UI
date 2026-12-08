@@ -319,7 +319,12 @@ impl Default for TelemetryState {
     }
 }
 
-pub fn spawn_poller(base_url: Arc<Mutex<String>>, state: Arc<Mutex<TelemetryState>>) {
+pub fn spawn_poller(
+    base_url: Arc<Mutex<String>>,
+    state: Arc<Mutex<TelemetryState>>,
+    service_verified: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
     thread::spawn(move || {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_millis(2500))
@@ -335,6 +340,7 @@ pub fn spawn_poller(base_url: Arc<Mutex<String>>, state: Arc<Mutex<TelemetryStat
                     let parsed_status = resp.json::<V1Status>().ok();
                     let svc = parsed_status.as_ref().and_then(|s| s.service.as_deref()).unwrap_or("");
                     if !svc.eq_ignore_ascii_case("basalt") {
+                        service_verified.store(false, Ordering::SeqCst);
                         let mut st = state.lock().unwrap();
                         st.online = false;
                         st.status = None;
@@ -343,6 +349,7 @@ pub fn spawn_poller(base_url: Arc<Mutex<String>>, state: Arc<Mutex<TelemetryStat
                         thread::sleep(Duration::from_millis(1200));
                         continue;
                     }
+                    service_verified.store(true, Ordering::SeqCst);
                     let metrics = client
                         .get(format!("{url}/metrics"))
                         .send()
@@ -386,6 +393,7 @@ pub fn spawn_poller(base_url: Arc<Mutex<String>>, state: Arc<Mutex<TelemetryStat
                     }
                 }
                 _ => {
+                    service_verified.store(false, Ordering::SeqCst);
                     let mut st = state.lock().unwrap();
                     st.online = false;
                     st.status = None;
