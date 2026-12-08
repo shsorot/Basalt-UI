@@ -35,10 +35,14 @@ pub struct GitInfo {
 #[derive(Debug, Clone, Default)]
 pub struct ExternalBasaltInfo {
     pub pid: u32,
+    pub parent_pid: u32,
+    pub name: String,
     pub mem_kib: u64,
+    pub listen_port: Option<u16>,
     pub is_port_listener: bool,
     pub is_managed: bool,
     pub is_attached_tree: bool,
+    pub tree_depth: u8,
 }
 
 impl ExternalBasaltInfo {
@@ -51,6 +55,7 @@ pub struct ProcessManager {
     pub managed_pid: Arc<AtomicU32>,
     pub managed_running: Arc<AtomicBool>,
     pub attached_pid: Arc<AtomicU32>,
+    pub user_detached: Arc<AtomicBool>,
     pub service_verified: Arc<AtomicBool>,
     pub detected_instances: Arc<Mutex<Vec<ExternalBasaltInfo>>>,
     pub local_logs: Arc<Mutex<VecDeque<String>>>,
@@ -69,6 +74,7 @@ impl Default for ProcessManager {
             managed_pid: Arc::new(AtomicU32::new(0)),
             managed_running: Arc::new(AtomicBool::new(false)),
             attached_pid: Arc::new(AtomicU32::new(0)),
+            user_detached: Arc::new(AtomicBool::new(false)),
             service_verified: Arc::new(AtomicBool::new(false)),
             detected_instances: Arc::new(Mutex::new(Vec::new())),
             local_logs: Arc::new(Mutex::new(VecDeque::with_capacity(800))),
@@ -121,33 +127,39 @@ fn kill_tree(pid: u32) {
     }
 }
 
-/// Find PID listening on TCP port (used if user stops an externally-started Basalt server).
-pub fn find_pid_on_port(port: u16) -> Option<u32> {
+/// Map every TCP LISTENING PID on Windows to its first local port in one `netstat` call.
+pub fn list_listening_ports_by_pid() -> HashMap<u32, u16> {
+    let mut map = HashMap::new();
     #[cfg(windows)]
     {
         let mut cmd = Command::new("netstat");
         cmd.args(["-ano", "-p", "TCP"]);
         cmd.creation_flags(CREATE_NO_WINDOW);
-        let out = cmd.output().ok()?;
-        let txt = String::from_utf8_lossy(&out.stdout);
-        let needle = format!(":{port}");
-        for line in txt.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("LISTENING") && parts[1].ends_with(&needle) {
-                if let Ok(pid) = parts[4].parse::<u32>() {
-                    if pid > 0 {
-                        return Some(pid);
+        if let Ok(out) = cmd.output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("LISTENING") {
+                    if let Ok(pid) = parts[4].parse::<u32>() {
+                        if pid > 0 {
+                            if let Some(port) = parts[1].rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) {
+                                map.entry(pid).or_insert(port);
+                            }
+                        }
                     }
                 }
             }
         }
-        None
     }
-    #[cfg(not(windows))]
-    {
-        let _ = port;
-        None
-    }
+    map
+}
+
+/// Find PID listening on TCP port (used if user stops an externally-started Basalt server).
+pub fn find_pid_on_port(port: u16) -> Option<u32> {
+    list_listening_ports_by_pid()
+        .into_iter()
+        .find(|&(_pid, p)| p == port)
+        .map(|(pid, _)| pid)
 }
 
 #[cfg(windows)]
@@ -274,80 +286,231 @@ pub fn list_basalt_os_processes() -> Vec<(u32, u64)> {
     res
 }
 
+/// Probes a local TCP port's `/api/health` (fast 300ms timeout) to confirm `"service": "basalt"`.
+fn probe_is_basalt_http(client: &reqwest::blocking::Client, port: u16) -> bool {
+    for path in ["/api/health", "/v1/status"] {
+        if let Ok(resp) = client.get(format!("http://127.0.0.1:{port}{path}")).send() {
+            if let Ok(val) = resp.json::<serde_json::Value>() {
+                if val.get("service").and_then(|s| s.as_str()).map(|s| s.eq_ignore_ascii_case("basalt")).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Orders discovered processes into parent -> child tree order and computes `tree_depth`.
+pub fn order_process_trees(items: Vec<ExternalBasaltInfo>) -> Vec<ExternalBasaltInfo> {
+    let by_pid: HashMap<u32, ExternalBasaltInfo> = items.iter().cloned().map(|i| (i.pid, i)).collect();
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut roots: Vec<u32> = Vec::new();
+    for item in &items {
+        if item.parent_pid != 0 && item.parent_pid != item.pid && by_pid.contains_key(&item.parent_pid) {
+            children.entry(item.parent_pid).or_default().push(item.pid);
+        } else {
+            roots.push(item.pid);
+        }
+    }
+    roots.sort_unstable();
+    for ch in children.values_mut() {
+        ch.sort_unstable();
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    let mut visited = std::collections::HashSet::new();
+    fn visit(
+        pid: u32,
+        depth: u8,
+        by_pid: &HashMap<u32, ExternalBasaltInfo>,
+        children: &HashMap<u32, Vec<u32>>,
+        visited: &mut std::collections::HashSet<u32>,
+        out: &mut Vec<ExternalBasaltInfo>,
+    ) {
+        if !visited.insert(pid) {
+            return;
+        }
+        if let Some(mut info) = by_pid.get(&pid).cloned() {
+            info.tree_depth = depth;
+            out.push(info);
+        }
+        if let Some(kids) = children.get(&pid) {
+            for &kid in kids {
+                visit(kid, depth.saturating_add(1), by_pid, children, visited, out);
+            }
+        }
+    }
+    for r in roots {
+        visit(r, 0, &by_pid, &children, &mut visited, &mut out);
+    }
+    for item in items {
+        if !visited.contains(&item.pid) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 impl ProcessManager {
-    /// Background scanner that discovers running/orphaned basalt.exe instances and auto-attaches on launch.
-    /// Uses process-tree ancestry so child `python.exe` and GPU worker `basalt.exe` processes are recognized
-    /// as part of the active Managed/Attached tree and NEVER flagged or killed as orphans.
-    /// Only treats the port listener as Basalt when `service_verified` is true (`"service": "basalt"`).
-    pub fn spawn_instance_scanner(&self, port_shared: Arc<Mutex<u16>>) {
+    /// Background scanner that discovers ALL running Basalt process trees (`basalt.exe` CLI ->
+    /// `python.exe -m serve.server` -> `basalt.exe` GPU engine, or standalone `python.exe -m serve.server`
+    /// on any port) and auto-attaches on launch. Never touches Strata or unrelated servers.
+    pub fn spawn_instance_scanner(&self, port_shared: Arc<Mutex<u16>>, base_url_shared: Arc<Mutex<String>>) {
         let managed_pid = self.managed_pid.clone();
         let attached_pid = self.attached_pid.clone();
+        let user_detached = self.user_detached.clone();
         let service_verified = self.service_verified.clone();
         let detected = self.detected_instances.clone();
         let logs = self.local_logs.clone();
 
         thread::spawn(move || {
+            let probe_client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_millis(350))
+                .build()
+                .expect("probe client");
+            // Cache (pid, port) -> is_basalt so unrelated python listeners (Hermes/Strata/MCP) are probed at most once
+            let mut py_port_cache: HashMap<(u32, u16), bool> = HashMap::new();
             let mut announced_attach: u32 = 0;
+
             loop {
-                let port = *port_shared.lock().unwrap();
+                let target_port = *port_shared.lock().unwrap();
                 let is_verified_basalt = service_verified.load(Ordering::SeqCst);
-                let port_pid = if is_verified_basalt {
-                    find_pid_on_port(port)
-                } else {
-                    None
-                };
+                let listen_ports = list_listening_ports_by_pid();
                 let cur_managed = managed_pid.load(Ordering::SeqCst);
                 let (parents, all_procs) = snapshot_os_processes();
 
-                let mut instances: Vec<ExternalBasaltInfo> = Vec::new();
+                let name_by_pid: HashMap<u32, String> = all_procs
+                    .iter()
+                    .map(|(pid, _ppid, img)| (*pid, img.clone()))
+                    .collect();
+
+                // Prune dead PIDs from cache
+                py_port_cache.retain(|&(pid, _), _| parents.contains_key(&pid));
+
+                // 1. Seed with all `basalt.exe` processes
+                let mut basalt_pids: std::collections::HashSet<u32> = std::collections::HashSet::new();
                 for (pid, _ppid, img) in &all_procs {
                     if img.eq_ignore_ascii_case("basalt.exe") {
-                        #[cfg(windows)]
-                        let mem_kib = process_mem_kib(*pid);
-                        #[cfg(not(windows))]
-                        let mem_kib = 0;
-                        instances.push(ExternalBasaltInfo {
-                            pid: *pid,
-                            mem_kib,
-                            is_port_listener: port_pid == Some(*pid),
-                            is_managed: is_descendant_of(*pid, cur_managed, &parents),
-                            is_attached_tree: false,
-                        });
+                        basalt_pids.insert(*pid);
+                    }
+                }
+                if cur_managed != 0 && parents.contains_key(&cur_managed) {
+                    basalt_pids.insert(cur_managed);
+                }
+
+                // 2. Include `python.exe` parents/children linked to any `basalt.exe` (or managed tree)
+                let initial_basalt: Vec<u32> = basalt_pids.iter().copied().collect();
+                for &bpid in &initial_basalt {
+                    if let Some(&pp) = parents.get(&bpid) {
+                        if let Some(pname) = name_by_pid.get(&pp) {
+                            if pname.eq_ignore_ascii_case("python.exe") || pname.eq_ignore_ascii_case("pythonw.exe") {
+                                basalt_pids.insert(pp);
+                            }
+                        }
+                    }
+                }
+                for (pid, ppid, img) in &all_procs {
+                    if (img.eq_ignore_ascii_case("python.exe") || img.eq_ignore_ascii_case("pythonw.exe"))
+                        && basalt_pids.contains(ppid)
+                    {
+                        basalt_pids.insert(*pid);
                     }
                 }
 
-                if let Some(pp) = port_pid {
-                    if !instances.iter().any(|i| i.pid == pp) {
-                        #[cfg(windows)]
-                        let mem_kib = process_mem_kib(pp);
-                        #[cfg(not(windows))]
-                        let mem_kib = 0;
-                        instances.push(ExternalBasaltInfo {
-                            pid: pp,
-                            mem_kib,
-                            is_port_listener: true,
-                            is_managed: is_descendant_of(pp, cur_managed, &parents),
-                            is_attached_tree: false,
-                        });
+                // 3. Include verified HTTP listener on target_port
+                if is_verified_basalt {
+                    if let Some((&pp, _)) = listen_ports.iter().find(|&(_, &p)| p == target_port) {
+                        basalt_pids.insert(pp);
                     }
                 }
 
-                // Auto-attach if we are not managing our own process and an external instance is running.
+                // 4. Discover standalone/unloaded `python.exe -m serve.server` Basalt listeners on ANY local port
+                for (&pid, &port) in &listen_ports {
+                    if basalt_pids.contains(&pid) {
+                        continue;
+                    }
+                    let is_py = name_by_pid
+                        .get(&pid)
+                        .map(|n| n.eq_ignore_ascii_case("python.exe") || n.eq_ignore_ascii_case("pythonw.exe"))
+                        .unwrap_or(false);
+                    if !is_py {
+                        continue;
+                    }
+                    let is_basalt = *py_port_cache
+                        .entry((pid, port))
+                        .or_insert_with(|| probe_is_basalt_http(&probe_client, port));
+                    if is_basalt {
+                        basalt_pids.insert(pid);
+                        // Also include its parent if it is basalt.exe
+                        if let Some(&pp) = parents.get(&pid) {
+                            if name_by_pid.get(&pp).map(|n| n.eq_ignore_ascii_case("basalt.exe")).unwrap_or(false) {
+                                basalt_pids.insert(pp);
+                            }
+                        }
+                    }
+                }
+
+                let mut instances: Vec<ExternalBasaltInfo> = basalt_pids
+                    .into_iter()
+                    .map(|pid| {
+                        let ppid = parents.get(&pid).copied().unwrap_or(0);
+                        let raw_name = name_by_pid.get(&pid).cloned().unwrap_or_else(|| "basalt.exe".into());
+                        let lport = listen_ports.get(&pid).copied();
+                        let display_name = if raw_name.eq_ignore_ascii_case("python.exe") || raw_name.eq_ignore_ascii_case("pythonw.exe") {
+                            match lport {
+                                Some(p) => format!("python.exe (serve :{p})"),
+                                None => "python.exe (serve)".into(),
+                            }
+                        } else {
+                            raw_name
+                        };
+                        #[cfg(windows)]
+                        let mem_kib = process_mem_kib(pid);
+                        #[cfg(not(windows))]
+                        let mem_kib = 0;
+                        ExternalBasaltInfo {
+                            pid,
+                            parent_pid: ppid,
+                            name: display_name,
+                            mem_kib,
+                            listen_port: lport,
+                            is_port_listener: lport.is_some(),
+                            is_managed: is_descendant_of(pid, cur_managed, &parents),
+                            is_attached_tree: false,
+                            tree_depth: 0,
+                        }
+                    })
+                    .collect();
+
+                // Auto-attach if we are not managing our own process and an external Basalt instance is running.
                 if cur_managed == 0 {
                     let prev = attached_pid.load(Ordering::SeqCst);
                     let still_alive = prev != 0 && instances.iter().any(|i| i.pid == prev);
                     let active_attach = if still_alive {
                         prev
+                    } else if user_detached.load(Ordering::SeqCst) {
+                        attached_pid.store(0, Ordering::SeqCst);
+                        0
                     } else {
                         let candidate = instances
                             .iter()
-                            .find(|i| i.is_port_listener)
+                            .find(|i| i.listen_port == Some(target_port))
+                            .or_else(|| instances.iter().find(|i| i.is_port_listener))
                             .or_else(|| instances.iter().max_by_key(|i| i.mem_kib))
                             .map(|i| i.pid)
                             .unwrap_or(0);
                         attached_pid.store(candidate, Ordering::SeqCst);
                         if candidate != 0 && candidate != announced_attach {
                             announced_attach = candidate;
+                            // If we are offline on target_port and this discovered Basalt tree listens on another port, link to it!
+                            if !is_verified_basalt {
+                                if let Some(lp) = instances.iter().find(|i| i.pid == candidate).and_then(|i| i.listen_port) {
+                                    if lp != target_port {
+                                        *port_shared.lock().unwrap() = lp;
+                                        *base_url_shared.lock().unwrap() = format!("http://127.0.0.1:{lp}");
+                                    }
+                                }
+                            }
                             let ts = Local::now().format("%H:%M:%S");
                             push_log(
                                 &logs,
@@ -381,16 +544,48 @@ impl ProcessManager {
                     announced_attach = 0;
                 }
 
-                *detected.lock().unwrap() = instances;
+                *detected.lock().unwrap() = order_process_trees(instances);
                 thread::sleep(std::time::Duration::from_secs(2));
             }
         });
     }
 
-    pub fn attach_to_pid(&self, pid: u32) {
-        self.attached_pid.store(pid, Ordering::SeqCst);
+    /// Attaches to a discovered Basalt process (walking up to its tree root) and returns
+    /// the listening HTTP port of that process tree (if any) so the UI can link live telemetry to it.
+    pub fn attach_to_pid(&self, pid: u32) -> Option<u16> {
+        let instances = self.detected_instances.lock().unwrap().clone();
+        let parents: HashMap<u32, u32> = instances.iter().map(|i| (i.pid, i.parent_pid)).collect();
+        let mut root = pid;
+        while let Some(&pp) = parents.get(&root) {
+            if pp != 0 && pp != root && parents.contains_key(&pp) {
+                root = pp;
+            } else {
+                break;
+            }
+        }
+        // Find listening port anywhere in this process tree
+        let tree_port = instances
+            .iter()
+            .filter(|i| is_descendant_of(i.pid, root, &parents))
+            .find_map(|i| i.listen_port);
+
+        self.user_detached.store(false, Ordering::SeqCst);
+        self.attached_pid.store(root, Ordering::SeqCst);
         let ts = Local::now().format("%H:%M:%S");
-        push_log(&self.local_logs, format!("[{ts}] Attached to Basalt process (PID {pid})."), 800);
+        match tree_port {
+            Some(p) => push_log(&self.local_logs, format!("[{ts}] Attached to Basalt process tree (root PID {root}, port {p})."), 800),
+            None => push_log(&self.local_logs, format!("[{ts}] Attached to Basalt process tree (root PID {root})."), 800),
+        }
+        tree_port
+    }
+
+    pub fn detach(&self) {
+        self.user_detached.store(true, Ordering::SeqCst);
+        let prev = self.attached_pid.swap(0, Ordering::SeqCst);
+        if prev != 0 {
+            let ts = Local::now().format("%H:%M:%S");
+            push_log(&self.local_logs, format!("[{ts}] Detached from Basalt PID {prev} (process kept running)."), 800);
+        }
     }
 
     pub fn kill_specific_pid(&self, pid: u32) {
@@ -483,6 +678,7 @@ impl ProcessManager {
         };
 
         let pid = child.id();
+        self.user_detached.store(false, Ordering::SeqCst);
         self.managed_pid.store(pid, Ordering::SeqCst);
         self.managed_running.store(true, Ordering::SeqCst);
 
@@ -1060,5 +1256,12 @@ mod tests {
         assert!(is_descendant_of(3000, 1000, &parents));
         assert!(!is_descendant_of(9999, 1000, &parents));
         assert!(!is_descendant_of(3000, 0, &parents));
+
+        let ordered = order_process_trees(vec![
+            ExternalBasaltInfo { pid: 3000, parent_pid: 2000, name: "basalt.exe".into(), ..Default::default() },
+            ExternalBasaltInfo { pid: 1000, parent_pid: 500, name: "basalt.exe".into(), ..Default::default() },
+            ExternalBasaltInfo { pid: 2000, parent_pid: 1000, name: "python.exe (serve :8080)".into(), listen_port: Some(8080), is_port_listener: true, ..Default::default() },
+        ]);
+        assert_eq!(ordered.iter().map(|i| (i.pid, i.tree_depth)).collect::<Vec<_>>(), vec![(1000, 0), (2000, 1), (3000, 2)]);
     }
 }

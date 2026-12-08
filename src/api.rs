@@ -1,106 +1,119 @@
 #![allow(dead_code)]
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelStatusValue {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub value: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelMeta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub n_ctx: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelArch {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub input_modalities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ServedModel {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub status: ModelStatusValue,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub asleep: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub meta: ModelMeta,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub architecture: ModelArch,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GpuInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub used_mib: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub total_mib: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub util_pct: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub temp_c: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub power_w: f64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RamInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub used_gib: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub total_gib: f64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MachineInfo {
+    #[serde(default)]
     pub gpu: Option<GpuInfo>,
+    #[serde(default)]
     pub ram: Option<RamInfo>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct StatusContext {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub native: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub max_positions: u64,
+    #[serde(default)]
     pub elastic_kv_ceiling: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LastTimings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub cache_n: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub prompt_n: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub prompt_ms: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub prompt_per_second: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub predicted_n: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub predicted_ms: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub predicted_per_second: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub draft_n: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub draft_n_accepted: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LoadProgress {
+    #[serde(default)]
     pub percent: Option<f64>,
+    #[serde(default)]
     pub gib: Option<f64>,
 }
 
@@ -110,11 +123,11 @@ pub struct V1Status {
     pub service: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub loaded: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub loading: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub asleep: bool,
     #[serde(default)]
     pub engine: Option<String>,
@@ -128,27 +141,27 @@ pub struct V1Status {
     pub last_timings: Option<LastTimings>,
     #[serde(default)]
     pub machine: Option<MachineInfo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub models: Vec<ServedModel>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ExpertsMap {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub total: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub tier: Vec<u8>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub routed: Vec<f32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub recent: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SpillInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub experts: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub bytes: u64,
 }
 
@@ -166,7 +179,7 @@ pub struct EngineMetrics {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LiveMetrics {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub state: String,
     #[serde(default)]
     pub phase: Option<String>,
@@ -180,15 +193,15 @@ pub struct LiveMetrics {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HistorySeries {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub tok_s: Vec<Option<f32>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub prefill_tok_s_mean: Vec<Option<f32>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RecentRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub id: String,
     #[serde(default)]
     pub path: Option<String>,
@@ -218,27 +231,27 @@ pub struct RecentRequest {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TotalsMetrics {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub requests: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub prompt: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub written: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub reused: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MetricsSnapshot {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub live: LiveMetrics,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub history: HistorySeries,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub engine: EngineMetrics,
     #[serde(default)]
     pub experts_map: Option<ExpertsMap>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub requests: Vec<RecentRequest>,
     #[serde(default)]
     pub totals: Option<TotalsMetrics>,
@@ -246,9 +259,9 @@ pub struct MetricsSnapshot {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SlotInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub id: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_processing: bool,
     #[serde(default)]
     pub state: Option<String>,
@@ -256,15 +269,15 @@ pub struct SlotInfo {
     pub api: Option<String>,
     #[serde(default)]
     pub tok_s: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub ctx_used: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub n_ctx: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub generated: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub drafts_offered: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub drafts_accepted: u64,
     #[serde(default)]
     pub draft_len: Option<f64>,
@@ -276,25 +289,26 @@ pub struct SlotInfo {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ApiLogLine {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub id: u64,
     #[serde(default)]
     pub level: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub text: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ApiLogsResp {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     lines: Vec<ApiLogLine>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     last: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct TelemetryState {
     pub online: bool,
+    pub foreign_service: Option<String>,
     pub status: Option<V1Status>,
     pub metrics: Option<MetricsSnapshot>,
     pub slots: Vec<SlotInfo>,
@@ -308,6 +322,7 @@ impl Default for TelemetryState {
     fn default() -> Self {
         Self {
             online: false,
+            foreign_service: None,
             status: None,
             metrics: None,
             slots: Vec::new(),
@@ -336,20 +351,52 @@ pub fn spawn_poller(
             let status_res = client.get(format!("{url}/v1/status")).send();
 
             match status_res {
-                Ok(resp) if resp.status().is_success() => {
-                    let parsed_status = resp.json::<V1Status>().ok();
-                    let svc = parsed_status.as_ref().and_then(|s| s.service.as_deref()).unwrap_or("");
+                Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 503 => {
+                    let is_starting_503 = resp.status().as_u16() == 503;
+                    let raw_val = resp.json::<serde_json::Value>().ok();
+                    let svc = raw_val
+                        .as_ref()
+                        .and_then(|v| v.get("service"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
                     if !svc.eq_ignore_ascii_case("basalt") {
                         service_verified.store(false, Ordering::SeqCst);
                         let mut st = state.lock().unwrap();
                         st.online = false;
+                        st.foreign_service = if !svc.is_empty() {
+                            Some(svc.to_string())
+                        } else if !is_starting_503 {
+                            Some("non-Basalt server".into())
+                        } else {
+                            None
+                        };
                         st.status = None;
                         st.metrics = None;
                         st.slots.clear();
                         thread::sleep(Duration::from_millis(1200));
                         continue;
                     }
+
                     service_verified.store(true, Ordering::SeqCst);
+                    let parsed_status = raw_val
+                        .and_then(|v| serde_json::from_value::<V1Status>(v).ok())
+                        .or_else(|| {
+                            Some(V1Status {
+                                service: Some("basalt".into()),
+                                loading: is_starting_503,
+                                ..Default::default()
+                            })
+                        });
+
+                    if is_starting_503 {
+                        let mut st = state.lock().unwrap();
+                        st.online = true;
+                        st.foreign_service = None;
+                        st.status = parsed_status;
+                        thread::sleep(Duration::from_millis(1000));
+                        continue;
+                    }
+
                     let metrics = client
                         .get(format!("{url}/metrics"))
                         .send()
@@ -376,6 +423,7 @@ pub fn spawn_poller(
 
                     let mut st = state.lock().unwrap();
                     st.online = true;
+                    st.foreign_service = None;
                     st.status = parsed_status;
                     st.metrics = metrics;
                     st.slots = slots;
@@ -393,12 +441,29 @@ pub fn spawn_poller(
                     }
                 }
                 _ => {
-                    service_verified.store(false, Ordering::SeqCst);
+                    let health_val = client
+                        .get(format!("{url}/api/health"))
+                        .send()
+                        .ok()
+                        .and_then(|r| r.json::<serde_json::Value>().ok());
+                    let health_svc = health_val
+                        .as_ref()
+                        .and_then(|v| v.get("service"))
+                        .and_then(|s| s.as_str());
+                    let is_basalt = health_svc.map(|s| s.eq_ignore_ascii_case("basalt")).unwrap_or(false);
+                    service_verified.store(is_basalt, Ordering::SeqCst);
                     let mut st = state.lock().unwrap();
-                    st.online = false;
-                    st.status = None;
-                    st.metrics = None;
-                    st.slots.clear();
+                    st.online = is_basalt;
+                    st.foreign_service = if !is_basalt {
+                        health_svc.map(|s| s.to_string())
+                    } else {
+                        None
+                    };
+                    if !is_basalt {
+                        st.status = None;
+                        st.metrics = None;
+                        st.slots.clear();
+                    }
                 }
             }
 
@@ -445,4 +510,31 @@ pub fn post_control_async(
         st.action_busy = false;
         st.action_message = Some(msg);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_status_handles_null_numeric_fields() {
+        let payload = r#"{
+            "service": "basalt",
+            "model": "Qwen4-35B-A3B-Heretic",
+            "loaded": true,
+            "loading": false,
+            "context": { "native": null, "max_positions": 1048576, "elastic_kv_ceiling": null },
+            "machine": {
+                "gpu": { "name": "RTX 5060 Ti", "used_mib": 12000, "total_mib": 16303, "util_pct": null, "temp_c": null, "power_w": null },
+                "ram": { "used_gib": 14.2, "total_gib": null }
+            },
+            "models": [
+                { "id": "Qwen4-35B-A3B-Heretic", "status": { "value": "loaded" }, "asleep": null, "meta": { "n_ctx": null } }
+            ]
+        }"#;
+        let parsed: V1Status = serde_json::from_str(payload).expect("must parse null fields");
+        assert_eq!(parsed.service.as_deref(), Some("basalt"));
+        assert!(parsed.loaded);
+        assert_eq!(parsed.machine.unwrap().gpu.unwrap().power_w, 0.0);
+    }
 }

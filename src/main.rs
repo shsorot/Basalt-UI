@@ -88,7 +88,7 @@ impl BasaltUiApp {
         let telemetry = Arc::new(Mutex::new(TelemetryState::default()));
         let proc_mgr = ProcessManager::default();
         spawn_poller(base_url_shared.clone(), telemetry.clone(), proc_mgr.service_verified.clone());
-        proc_mgr.spawn_instance_scanner(port_shared.clone());
+        proc_mgr.spawn_instance_scanner(port_shared.clone(), base_url_shared.clone());
         let root = PathBuf::from(&prefs.basalt_root);
         proc_mgr.refresh_git_and_toolchain(root.clone(), false);
 
@@ -279,7 +279,11 @@ impl BasaltUiApp {
                                     .size(11.5)
                                     .color(WARN),
                             )
-                            .on_hover_text("Attached automatically to an existing/orphaned Basalt instance. Click 'Stop Basalt' to terminate it cleanly, or close this window to detach.");
+                            .on_hover_text("Linked to a running background Basalt process tree. Click 'Stop Basalt' to stop it, or 'Detach' to leave it running.");
+                            if ui.small_button("Detach").clicked() {
+                                self.proc_mgr.detach();
+                                self.notify("Detached from background Basalt (process left running).", FG_2);
+                            }
                         }
                     }
 
@@ -289,7 +293,7 @@ impl BasaltUiApp {
                         ui.label(RichText::new(host).monospace().size(12.0).color(FG_3));
                         ui.add_space(10.0);
 
-                        let (state_text, state_col, load_pct) = compute_state_badge(snap, managed);
+                        let (state_text, state_col, load_pct) = compute_state_badge(snap, managed, attached_pid);
                         ui.vertical(|ui| {
                             ui.label(RichText::new(state_text).monospace().size(13.0).strong().color(state_col));
                             if let Some(pct) = load_pct {
@@ -542,8 +546,27 @@ impl BasaltUiApp {
             });
     }
 
-    fn render_monitor_tab(&self, ui: &mut egui::Ui, snap: &TelemetryState) {
+    fn render_monitor_tab(&mut self, ui: &mut egui::Ui, snap: &TelemetryState) {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            if let Some(svc) = &snap.foreign_service {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(WARN.r(), WARN.g(), WARN.b(), 26))
+                    .stroke(Stroke::new(1.0_f32, WARN))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Port {} is serving '{svc}' (not Basalt). Basalt-UI will not attach to or stop it.",
+                                self.server_port()
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(WARN),
+                        );
+                    });
+                ui.add_space(6.0);
+            }
             ui.columns(2, |cols| {
                 // Hardware card
                 cols[0].group(|ui| {
@@ -613,14 +636,16 @@ impl BasaltUiApp {
 
             ui.add_space(8.0);
 
-            // Detected / Orphaned Basalt OS processes (allows attaching or killing stray background engines)
+            // Active & Background Basalt Process Trees (attach/detach/kill stray background engines)
             let instances = self.proc_mgr.detected_instances.lock().unwrap().clone();
             let attached_pid = self.proc_mgr.attached_pid.load(Ordering::SeqCst);
             let orphan_count = instances.iter().filter(|i| i.is_orphan()).count();
+            let mut pending_attach: Option<u32> = None;
+            let mut pending_detach = false;
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("BASALT PROCESSES ({})", instances.len()))
+                        RichText::new(format!("BASALT PROCESS TREES ({})", instances.len()))
                             .monospace()
                             .size(11.5)
                             .strong()
@@ -628,13 +653,13 @@ impl BasaltUiApp {
                     );
                     if orphan_count > 0 {
                         ui.label(
-                            RichText::new(format!("{orphan_count} orphaned"))
+                            RichText::new(format!("{orphan_count} unattached"))
                                 .monospace()
                                 .size(11.0)
                                 .color(WARN),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if accent_button(ui, "Kill All Orphans", ERR).clicked() {
+                            if accent_button(ui, "Kill All Unattached", ERR).clicked() {
                                 self.proc_mgr.kill_all_orphans();
                             }
                         });
@@ -642,32 +667,51 @@ impl BasaltUiApp {
                 });
                 ui.add_space(4.0);
                 if instances.is_empty() {
-                    ui.label(RichText::new("No basalt.exe processes running on this machine.").color(FG_3));
+                    ui.label(RichText::new("No active basalt.exe or Basalt serve.server processes detected.").color(FG_3));
                 } else {
                     for inst in &instances {
-                        let role = if inst.is_managed {
-                            (if inst.is_port_listener { "Managed (Server)" } else { "Managed (Engine)" }, OK)
-                        } else if inst.is_attached_tree {
-                            (if inst.pid == attached_pid { "Attached (Server)" } else { "Attached (Engine)" }, WARN)
-                        } else {
-                            ("Orphan", ACCENT)
+                        let indent = match inst.tree_depth {
+                            0 => "".to_string(),
+                            d => format!("{}└─ ", "  ".repeat((d - 1) as usize)),
                         };
-                        let ram_str = if inst.mem_kib > 0 {
-                            format!("{:.2} GiB RAM", inst.mem_kib as f64 / (1024.0 * 1024.0))
+                        let kind = if inst.is_port_listener {
+                            "Server"
+                        } else if inst.tree_depth == 0 && inst.mem_kib < 128 * 1024 {
+                            "CLI"
                         } else {
-                            "listener".to_string()
+                            "Engine"
+                        };
+                        let (role_lbl, role_col) = if inst.is_managed {
+                            (format!("Managed ({kind})"), OK)
+                        } else if inst.is_attached_tree {
+                            (format!("Attached ({kind})"), WARN)
+                        } else if inst.is_port_listener {
+                            ("Background Server".into(), ACCENT)
+                        } else {
+                            (format!("Unattached ({kind})"), ACCENT)
+                        };
+                        let ram_str = if inst.mem_kib >= 1024 * 1024 {
+                            format!("{:.2} GiB", inst.mem_kib as f64 / (1024.0 * 1024.0))
+                        } else if inst.mem_kib > 0 {
+                            format!("{:.0} MiB", inst.mem_kib as f64 / 1024.0)
+                        } else {
+                            "active".to_string()
                         };
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("PID {:<6}", inst.pid)).monospace().strong().color(FG));
-                            ui.label(RichText::new(role.0).monospace().size(11.5).color(role.1));
+                            ui.label(RichText::new(format!("{indent}PID {:<6} {}", inst.pid, inst.name)).monospace().strong().color(FG));
+                            ui.label(RichText::new(&role_lbl).monospace().size(11.5).color(role_col));
                             ui.label(RichText::new(format!("· {ram_str}")).monospace().size(11.5).color(FG_3));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button(RichText::new("Kill").color(ERR)).clicked() {
                                     self.proc_mgr.kill_specific_pid(inst.pid);
                                 }
                                 if inst.is_orphan() {
-                                    if ui.small_button("Attach").clicked() {
-                                        self.proc_mgr.attach_to_pid(inst.pid);
+                                    if ui.small_button(RichText::new("Attach").color(OK)).clicked() {
+                                        pending_attach = Some(inst.pid);
+                                    }
+                                } else if inst.is_attached_tree && inst.tree_depth == 0 && attached_pid != 0 {
+                                    if ui.small_button("Detach").clicked() {
+                                        pending_detach = true;
                                     }
                                 }
                             });
@@ -675,6 +719,22 @@ impl BasaltUiApp {
                     }
                 }
             });
+            if let Some(pid) = pending_attach {
+                let linked_port = self.proc_mgr.attach_to_pid(pid);
+                if let Some(p) = linked_port {
+                    let new_url = format!("http://127.0.0.1:{p}");
+                    self.prefs.server_url = new_url.clone();
+                    *self.base_url_shared.lock().unwrap() = new_url;
+                    *self.port_shared.lock().unwrap() = p;
+                    save_prefs(&self.prefs);
+                    self.notify(format!("Attached to Basalt tree (PID {pid}) on port {p}."), OK);
+                } else {
+                    self.notify(format!("Attached to Basalt process tree (PID {pid})."), OK);
+                }
+            } else if pending_detach {
+                self.proc_mgr.detach();
+                self.notify("Detached from background Basalt (process left running).", FG_2);
+            }
 
             ui.add_space(8.0);
 
@@ -1415,6 +1475,11 @@ impl BasaltUiApp {
 impl eframe::App for BasaltUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(500));
+        // Keep UI server_url synced if the background auto-attacher linked to a running Basalt port
+        let shared_url = self.base_url_shared.lock().unwrap().clone();
+        if shared_url != self.prefs.server_url {
+            self.prefs.server_url = shared_url;
+        }
         let snap = self.telemetry.lock().unwrap().clone();
 
         egui::TopBottomPanel::top("basalt_header")
@@ -1463,10 +1528,15 @@ fn glass_or_cpu() -> Color32 {
     T_PEER
 }
 
-fn compute_state_badge(snap: &TelemetryState, managed: bool) -> (String, Color32, Option<f64>) {
+fn compute_state_badge(snap: &TelemetryState, managed: bool, attached_pid: u32) -> (String, Color32, Option<f64>) {
+    if let Some(svc) = &snap.foreign_service {
+        return (format!("Port busy ({svc})"), WARN, None);
+    }
     if !snap.online {
         return if managed {
             ("Starting...".into(), WARN, None)
+        } else if attached_pid != 0 {
+            (format!("Starting · PID {attached_pid}"), WARN, None)
         } else {
             ("Offline".into(), FG_3, None)
         };
@@ -1497,7 +1567,11 @@ fn compute_state_badge(snap: &TelemetryState, managed: bool) -> (String, Color32
             _ => {}
         }
     }
-    ("Ready".into(), OK, None)
+    if !managed && attached_pid != 0 {
+        (format!("Ready · Attached {attached_pid}"), OK, None)
+    } else {
+        ("Ready".into(), OK, None)
+    }
 }
 
 fn pad_tail(raw: &[Option<f32>], len: usize) -> Vec<Option<f32>> {
