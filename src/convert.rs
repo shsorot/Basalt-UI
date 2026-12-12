@@ -251,7 +251,7 @@ pub fn inspect_checkpoint_dir(dir: &Path) -> SourceInspection {
             );
             if is_bf16 {
                 out.warning = Some(
-                    "Note: convert.py --checkpoint expects pre-quantized NVFP4/FP8 SafeTensors for dense qwen35 (Qwen3.8-27B). For a BF16 checkpoint (e.g. Heretic output), quantize to GGUF or NVFP4 first, then pack via GGUF or Checkpoint mode."
+                    "Note: convert.py --checkpoint expects pre-quantized NVFP4/FP8 SafeTensors for dense qwen35 (Qwen3.8-27B). For a BF16 checkpoint, quantize to GGUF or NVFP4 first, then pack via GGUF or Checkpoint mode."
                         .into(),
                 );
             }
@@ -1285,7 +1285,7 @@ mod tests {
 
     #[test]
     fn inspects_bf16_qwen4_and_qwen35_safetensors_accurately() {
-        // Qwen4 BF16 checkpoint (e.g., Heretic output)
+        // Qwen4 BF16 checkpoint
         let q4_dir = temp_dir("q4");
         fs::write(q4_dir.join("config.json"), r#"{"model_type": "qwen4_moe", "hidden_size": 2048}"#).unwrap();
         write_fake_safetensors(
@@ -1322,9 +1322,9 @@ mod tests {
         req.mode = ConvertMode::Checkpoint;
         req.detected_arch = DetectedArch::Qwen4MoE;
         req.qwen4_preset = Qwen4Preset::Nvfp4FiveStep;
-        req.source_path = r"F:\HF\Qwen4-Heretic".into();
-        req.out_path = r"F:\Basalt\models\Qwen4-Heretic-NVFP4.basalt".into();
-        req.drafter_dir = r"F:\HF\DFlash2".into();
+        req.source_path = "checkpoints/Qwen4-35B-A3B".into();
+        req.out_path = "models/Qwen4-35B-A3B-NVFP4.basalt".into();
+        req.drafter_dir = "checkpoints/DFlash2".into();
 
         let steps = build_convert_steps(&req).expect("qwen4 5-step");
         assert_eq!(steps.len(), 4);
@@ -1339,9 +1339,9 @@ mod tests {
         // GGUF mode with --sections-from
         let mut g = ConvertRequest::default();
         g.mode = ConvertMode::Gguf;
-        g.source_path = r"F:\GGUF\Model-00001-of-00002.gguf".into();
-        g.sections_from = r"F:\Basalt\models\Base.basalt".into();
-        g.out_path = r"F:\Basalt\models\Model.basalt".into();
+        g.source_path = "gguf/Model-00001-of-00002.gguf".into();
+        g.sections_from = "models/Base.basalt".into();
+        g.out_path = "models/Model.basalt".into();
         let gsteps = build_convert_steps(&g).expect("gguf steps");
         assert_eq!(gsteps.len(), 1);
         assert!(gsteps[0].args.contains(&"--gguf".to_string()));
@@ -1351,8 +1351,8 @@ mod tests {
         // EXL3 without --sections-from returns validation error
         let mut e = ConvertRequest::default();
         e.mode = ConvertMode::Exl3;
-        e.source_path = r"F:\EXL3\model".into();
-        e.out_path = r"F:\Basalt\models\exl3.basalt".into();
+        e.source_path = "exl3/model".into();
+        e.out_path = "models/exl3.basalt".into();
         assert!(build_convert_steps(&e).is_err());
     }
 }

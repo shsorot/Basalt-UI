@@ -839,16 +839,17 @@ mod tests {
     }
 
     #[test]
-    fn live_prerequisite_check_when_basalt_present() {
-        let root = Path::new(r"F:\Basalt");
+    fn live_prerequisite_check_when_basalt_test_root_set() {
+        let Ok(root_str) = std::env::var("BASALT_TEST_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root_str);
         if !root.exists() {
             return;
         }
-        let rep = check_all_prerequisites(root);
+        let rep = check_all_prerequisites(&root);
         assert!(rep.scanned);
-        assert_eq!(rep.os, PlatformOs::Windows);
-        assert_eq!(rep.pkg_mgr, PackageManager::Winget);
-        assert!(rep.convert_ready(), "expected convert ready on live machine: {:?}", rep.missing_convert());
-        assert!(rep.build_ready(), "expected build ready on live machine: {:?}", rep.missing_build());
+        assert!(rep.convert_ready(), "expected convert ready: {:?}", rep.missing_convert());
+        assert!(rep.build_ready(), "expected build ready: {:?}", rep.missing_build());
     }
 }

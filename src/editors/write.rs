@@ -532,8 +532,8 @@ mod tests {
     fn sample_models() -> Vec<BasaltModelInfo> {
         vec![
             BasaltModelInfo {
-                id: "Qwen4-35B-A3B-Heretic".into(),
-                model_path: "models/Qwen4-35B-A3B-Heretic.basalt".into(),
+                id: "Qwen4-35B-A3B".into(),
+                model_path: "models/Qwen4-35B-A3B-NVFP4.basalt".into(),
                 max_context: 1_048_576,
                 max_output: 32_768,
                 supports_vision: true,
@@ -544,8 +544,8 @@ mod tests {
                 loaded: true,
             },
             BasaltModelInfo {
-                id: "Qwen3.8-27B-heretic-ara-NVFP4".into(),
-                model_path: "models/Qwen3.8-27B-heretic-ara-NVFP4.basalt".into(),
+                id: "Qwen3.8-27B-NVFP4".into(),
+                model_path: "models/Qwen3.8-27B-NVFP4.basalt".into(),
                 max_context: 262_144,
                 max_output: 32_768,
                 supports_vision: true,
@@ -573,14 +573,14 @@ mod tests {
     }
 
     #[test]
-    fn jsonc_upsert_and_remove_preserve_comments_and_secrets() {
+    fn jsonc_upsert_and_remove_preserve_comments_and_unrelated_keys() {
         let orig = r#"{
   // Keep this user comment intact!
   "mcp": {
-    "civitai": { "token": "keep-untouched" } // inline trailing comment
+    "example_server": { "token": "keep-untouched" } // inline trailing comment
   },
   "providers": {
-    "strata": {
+    "other_local": {
       "settings": { "baseURL": "http://127.0.0.1:8081/v1" }
     }
   }
@@ -597,7 +597,7 @@ mod tests {
         assert!(updated.contains("keep-untouched"));
         let parsed = parse_jsonc(&updated).unwrap();
         assert_eq!(parsed["providers"]["basalt"]["settings"]["baseURL"], "http://127.0.0.1:8080/v1");
-        assert_eq!(parsed["providers"]["strata"]["settings"]["baseURL"], "http://127.0.0.1:8081/v1");
+        assert_eq!(parsed["providers"]["other_local"]["settings"]["baseURL"], "http://127.0.0.1:8081/v1");
 
         // Replace existing basalt key cleanly
         let replaced = jsonc_upsert_path(
@@ -616,7 +616,7 @@ mod tests {
         assert!(removed.contains("// Keep this user comment intact!"));
         let parsed3 = parse_jsonc(&removed).unwrap();
         assert!(parsed3["providers"].get("basalt").is_none());
-        assert!(parsed3["providers"].get("strata").is_some());
+        assert!(parsed3["providers"].get("other_local").is_some());
     }
 
     #[test]
@@ -640,14 +640,14 @@ mod tests {
         let opts = ConfigureOptions {
             base_url: "http://127.0.0.1:8080".into(),
             models: models.clone(),
-            default_model: Some("Qwen4-35B-A3B-Heretic".into()),
+            default_model: Some("Qwen4-35B-A3B".into()),
             set_as_default: true,
             api_key: "basalt-local".into(),
         };
 
         // 1. OpenCode
         let oc_path = root.join("opencode.jsonc");
-        fs::write(&oc_path, "{\n  // safety rules\n  \"providers\": { \"strata\": {} }\n}\n").unwrap();
+        fs::write(&oc_path, "{\n  // safety rules\n  \"providers\": { \"other_local\": {} }\n}\n").unwrap();
         let oc_ed = DetectedEditor {
             kind: EditorKind::OpenCode,
             detected: true,
@@ -671,13 +671,13 @@ mod tests {
         let oc_txt = fs::read_to_string(&oc_path).unwrap();
         assert!(oc_txt.contains("// safety rules"));
         let oc_val = parse_jsonc(&oc_txt).unwrap();
-        assert_eq!(oc_val["model"], "basalt/Qwen4-35B-A3B-Heretic");
-        assert!(oc_val["providers"]["basalt"]["models"].get("Qwen3.8-27B-heretic-ara-NVFP4").is_some());
-        assert!(oc_val["providers"].get("strata").is_some());
+        assert_eq!(oc_val["model"], "basalt/Qwen4-35B-A3B");
+        assert!(oc_val["providers"]["basalt"]["models"].get("Qwen3.8-27B-NVFP4").is_some());
+        assert!(oc_val["providers"].get("other_local").is_some());
 
         // 2. Zed
         let zed_path = root.join("zed_settings.json");
-        fs::write(&zed_path, "{\n  \"theme\": \"dark\",\n  \"language_models\": { \"openai_compatible\": { \"strata-local\": {} } }\n}\n").unwrap();
+        fs::write(&zed_path, "{\n  \"theme\": \"dark\",\n  \"language_models\": { \"openai_compatible\": { \"custom-local\": {} } }\n}\n").unwrap();
         let mut zed_ed = oc_ed.clone();
         zed_ed.kind = EditorKind::Zed;
         zed_ed.config_path = zed_path.clone();
@@ -685,8 +685,8 @@ mod tests {
         let zed_val = parse_jsonc(&fs::read_to_string(&zed_path).unwrap()).unwrap();
         assert_eq!(zed_val["language_models"]["llama.cpp"]["api_url"], "http://127.0.0.1:8080");
         assert_eq!(zed_val["language_models"]["llama.cpp"]["available_models"].as_array().unwrap().len(), 2);
-        assert!(zed_val["language_models"]["openai_compatible"].get("strata-local").is_some());
-        assert_eq!(zed_val["agent"]["default_model"]["model"], "Qwen4-35B-A3B-Heretic");
+        assert!(zed_val["language_models"]["openai_compatible"].get("custom-local").is_some());
+        assert_eq!(zed_val["agent"]["default_model"]["model"], "Qwen4-35B-A3B");
 
         // 3. Hermes YAML
         let hermes_path = root.join("hermes.yaml");
@@ -703,8 +703,8 @@ mod tests {
         assert!(hy.contains("# Hermes comment"));
         assert!(hy.contains("other:"));
         let insp = inspect_hermes_yaml(&hy);
-        assert_eq!(insp.provider_models, vec!["Qwen4-35B-A3B-Heretic", "Qwen3.8-27B-heretic-ara-NVFP4"]);
-        assert_eq!(insp.model_default.as_deref(), Some("Qwen4-35B-A3B-Heretic"));
+        assert_eq!(insp.provider_models, vec!["Qwen4-35B-A3B", "Qwen3.8-27B-NVFP4"]);
+        assert_eq!(insp.model_default.as_deref(), Some("Qwen4-35B-A3B"));
 
         // 4. Continue
         let cont_path = root.join("continue.json");
@@ -756,32 +756,41 @@ mod tests {
     }
 
     #[test]
-    fn extracts_models_from_live_basalt_config_when_present() {
-        let cfg_path = Path::new(r"F:\Basalt\basalt_config.json");
-        if !cfg_path.exists() {
-            return;
-        }
-        let raw = fs::read_to_string(cfg_path).unwrap();
-        let val: Value = serde_json::from_str(&raw).unwrap();
+    fn extracts_models_from_basalt_config() {
+        let val = json!({
+            "version": 2,
+            "engine": { "kv": "nvfp4", "reasoning-effort": "high", "vision": "dynamic" },
+            "models": [
+                {
+                    "alias": "Qwen4-35B-A3B",
+                    "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+                    "max-context": 1048576
+                },
+                {
+                    "model": "models/Gemma4-26B.basalt",
+                    "max-context": 262144,
+                    "vision": "off"
+                }
+            ]
+        });
         let models = extract_basalt_models(Some(&val), None);
-        assert!(models.len() >= 3, "expected configured models, got {}", models.len());
-        assert!(models.iter().any(|m| m.id == "Qwen4-35B-A3B-Heretic"));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "Qwen4-35B-A3B");
+        assert_eq!(models[0].max_context, 1_048_576);
+        assert!(models[0].supports_vision);
+        assert_eq!(models[0].kv, "nvfp4");
+        assert_eq!(models[1].id, "Gemma4-26B");
+        assert!(!models[1].supports_vision);
 
-        // Read-only detection verification against real machine configs (never writes)
-        let detected = detect_editors(Path::new(r"F:\Basalt"), "http://127.0.0.1:8080", &models);
-        assert!(detected.iter().any(|e| e.kind == EditorKind::OpenCode && e.detected));
-        assert!(detected.iter().any(|e| e.kind == EditorKind::Zed && e.detected));
-        assert!(detected.iter().any(|e| e.kind == EditorKind::VsCode && e.detected));
-        assert!(detected.iter().any(|e| e.kind == EditorKind::HermesAgent && e.detected));
-        for ed in detected.iter().filter(|e| e.detected) {
-            eprintln!(
-                "DETECTED {:24} status={:?} url={:?} listed={:?} missing={:?}",
-                ed.kind.display_name(),
-                ed.status,
-                ed.configured_url,
-                ed.listed_models,
-                ed.missing_models
-            );
+        // Optional read-only integration test when BASALT_TEST_ROOT is explicitly provided
+        if let Ok(root_str) = std::env::var("BASALT_TEST_ROOT") {
+            let root = PathBuf::from(root_str);
+            if let Ok(raw) = fs::read_to_string(root.join("basalt_config.json")) {
+                let live_val: Value = serde_json::from_str(&raw).unwrap();
+                let live_models = extract_basalt_models(Some(&live_val), None);
+                assert!(!live_models.is_empty());
+                let _detected = detect_editors(&root, "http://127.0.0.1:8080", &live_models);
+            }
         }
     }
 }

@@ -66,7 +66,7 @@ impl BasaltUiApp {
             ui.label(RichText::new("Hugging Face Search:").strong().color(FG_2));
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.hf_query)
-                    .hint_text("e.g. Qwen4, Heretic, Flash-Next, Gemma...")
+                    .hint_text("e.g. Qwen4, Flash-Next, Inkling, Gemma...")
                     .desired_width(search_w),
             );
             ui.checkbox(&mut self.hf_basalt_only, "Basalt packs only");

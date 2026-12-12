@@ -45,15 +45,16 @@ impl Default for UiPrefs {
 }
 
 pub fn detect_default_basalt_root() -> PathBuf {
+    let engine_bin = if cfg!(windows) { "basalt.exe" } else { "basalt" };
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors().skip(1) {
-            if ancestor.join("basalt_config.json").exists() || ancestor.join("bin").join("basalt.exe").exists() {
+            if ancestor.join("basalt_config.json").exists() || ancestor.join("bin").join(engine_bin).exists() {
                 return ancestor.to_path_buf();
             }
         }
-    }
-    if Path::new(r"F:\Basalt").exists() {
-        return PathBuf::from(r"F:\Basalt");
+        if let Some(parent) = exe.parent() {
+            return parent.to_path_buf();
+        }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }

@@ -981,12 +981,16 @@ mod tests {
     }
 
     #[test]
-    fn live_discovery_and_validation_when_basalt_present() {
-        let root = Path::new(r"F:\Basalt");
-        if !root.join("bin").join("basalt.exe").exists() || !root.join("serve").join("config.py").exists() {
+    fn live_discovery_and_validation_when_basalt_test_root_set() {
+        let Ok(root_str) = std::env::var("BASALT_TEST_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root_str);
+        let engine_bin = if cfg!(windows) { "basalt.exe" } else { "basalt" };
+        if !root.join("bin").join(engine_bin).exists() || !root.join("serve").join("config.py").exists() {
             return;
         }
-        let disc = discover_schema(root);
+        let disc = discover_schema(&root);
         assert!(disc.error.is_none(), "unexpected error: {:?}", disc.error);
         assert!(disc.engine_flag_count >= 100, "engine_flag_count={}", disc.engine_flag_count);
         assert!(disc.server_option_count >= 40, "server_option_count={}", disc.server_option_count);
@@ -998,7 +1002,7 @@ mod tests {
         assert!(disc.settings.iter().any(|s| s.key == "reasoning-effort"));
 
         if let Ok(raw) = fs::read_to_string(root.join("basalt_config.json")) {
-            let res = validate_config_with_basalt(root, &raw);
+            let res = validate_config_with_basalt(&root, &raw);
             assert!(res.is_ok(), "live basalt_config.json failed validation: {:?}", res);
         }
     }

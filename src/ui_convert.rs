@@ -153,9 +153,9 @@ impl BasaltUiApp {
                         ConvertMode::Utility => unreachable!(),
                     };
                     let src_hint = match self.conv_req.mode {
-                        ConvertMode::Checkpoint => r"e.g. F:\Models\Qwen4-35B-A3B-Heretic (folder with config.json + *.safetensors)",
-                        ConvertMode::Gguf => r"e.g. F:\Models\Model-00001-of-00002.gguf (shard 1 for split GGUFs)",
-                        ConvertMode::Exl3 => r"e.g. F:\Models\Qwen4-35B-A3B-exl3 (folder with EXL3 shards)",
+                        ConvertMode::Checkpoint => r"path\to\Qwen4-35B-A3B (folder with config.json + *.safetensors)",
+                        ConvertMode::Gguf => r"path\to\Model-00001-of-00002.gguf (shard 1 for split GGUFs)",
+                        ConvertMode::Exl3 => r"path\to\Qwen4-35B-A3B-exl3 (folder with EXL3 shards)",
                         ConvertMode::Utility => "",
                     };
 
@@ -212,7 +212,7 @@ impl BasaltUiApp {
                         ui.label(RichText::new("Output .basalt:  ").monospace().size(11.5).color(FG_2));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.conv_req.out_path)
-                                .hint_text(r"F:\Basalt\models\MyModel.basalt")
+                                .hint_text(r"path\to\models\MyModel.basalt")
                                 .desired_width(470.0),
                         );
                         if ui.button("Save As...").clicked() {

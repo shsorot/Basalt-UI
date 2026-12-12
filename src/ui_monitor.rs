@@ -306,7 +306,7 @@ impl BasaltUiApp {
                 ui.label(RichText::new("Basalt Folder:").monospace().color(FG_2));
                 let root_edit = ui.add(
                     egui::TextEdit::singleline(&mut self.prefs.basalt_root)
-                        .hint_text(r"F:\Basalt")
+                        .hint_text("Path to Basalt folder")
                         .desired_width(300.0),
                 );
                 if root_edit.lost_focus() {
