@@ -1,0 +1,778 @@
+use super::patch::{inspect_codex_toml, inspect_hermes_yaml, parse_jsonc};
+use super::{
+    normalize_base_url, openai_v1_url, BasaltModelInfo, DetectedEditor, EditorKind,
+    EditorSyncStatus,
+};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+// ============================================================================
+// Environment & Path Discovery Helpers
+// ============================================================================
+
+fn user_home() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn appdata_roaming() -> PathBuf {
+    std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| user_home().join("AppData").join("Roaming"))
+}
+
+fn appdata_local() -> PathBuf {
+    std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| user_home().join("AppData").join("Local"))
+}
+
+fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn find_vsix_in_basalt(basalt_root: &Path) -> Option<PathBuf> {
+    let dir = basalt_root.join("vscode-basalt-provider");
+    let entries = fs::read_dir(&dir).ok()?;
+    let mut vsixes: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("vsix"))
+        .collect();
+    vsixes.sort();
+    vsixes.pop()
+}
+
+fn find_basalt_vscode_ext(ext_root: &Path) -> Option<String> {
+    let entries = fs::read_dir(ext_root).ok()?;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with("local.basalt-copilot-provider-") && e.path().is_dir() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn compute_model_diff(
+    expected: &[BasaltModelInfo],
+    listed: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let listed_set: HashSet<&str> = listed.iter().map(|s| s.as_str()).collect();
+    let expected_set: HashSet<&str> = expected.iter().map(|m| m.id.as_str()).collect();
+    let missing = expected
+        .iter()
+        .filter(|m| !listed_set.contains(m.id.as_str()))
+        .map(|m| m.id.clone())
+        .collect();
+    let stale = listed
+        .iter()
+        .filter(|id| !expected_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    (missing, stale)
+}
+
+pub(super) fn urls_match(actual: Option<&str>, expected: &str) -> bool {
+    let Some(a) = actual else {
+        return false;
+    };
+    a.trim().trim_end_matches('/').eq_ignore_ascii_case(expected.trim().trim_end_matches('/'))
+}
+
+// ============================================================================
+// Editor Detection & Inspection
+// ============================================================================
+
+pub fn detect_editors(
+    basalt_root: &Path,
+    base_url: &str,
+    models: &[BasaltModelInfo],
+) -> Vec<DetectedEditor> {
+    let home = user_home();
+    let roaming = appdata_roaming();
+    let local = appdata_local();
+    let norm_base = normalize_base_url(base_url);
+    let v1_url = openai_v1_url(&norm_base);
+    let vsix = find_vsix_in_basalt(basalt_root);
+
+    let mut out = Vec::new();
+    for &kind in EditorKind::ALL {
+        let ed = match kind {
+            EditorKind::OpenCode => detect_opencode(&home, &local, &v1_url, models),
+            EditorKind::Zed => detect_zed(&roaming, &local, &norm_base, models),
+            EditorKind::VsCode => detect_vscode_family(
+                EditorKind::VsCode,
+                roaming.join("Code").join("User").join("settings.json"),
+                home.join(".vscode").join("extensions"),
+                &[
+                    PathBuf::from(r"C:\Program Files\Microsoft VS Code\bin\code.cmd"),
+                    local.join("Programs").join("Microsoft VS Code").join("bin").join("code.cmd"),
+                ],
+                &["code.cmd", "code.exe", "code"],
+                &norm_base,
+                models,
+                vsix.as_ref(),
+            ),
+            EditorKind::VsCodeInsiders => detect_vscode_family(
+                EditorKind::VsCodeInsiders,
+                roaming.join("Code - Insiders").join("User").join("settings.json"),
+                home.join(".vscode-insiders").join("extensions"),
+                &[
+                    PathBuf::from(r"C:\Program Files\Microsoft VS Code Insiders\bin\code-insiders.cmd"),
+                    local.join("Programs").join("Microsoft VS Code Insiders").join("bin").join("code-insiders.cmd"),
+                ],
+                &["code-insiders.cmd", "code-insiders.exe", "code-insiders"],
+                &norm_base,
+                models,
+                vsix.as_ref(),
+            ),
+            EditorKind::HermesAgent => detect_hermes(&home, &local, &v1_url, models),
+            EditorKind::ContinueExt => detect_continue(&home, &v1_url, models),
+            EditorKind::ClaudeCode => detect_claude_code(&home, &norm_base, models),
+            EditorKind::CodexCli => detect_codex(&home, &v1_url, models),
+            EditorKind::Cursor => detect_vscode_family(
+                EditorKind::Cursor,
+                roaming.join("Cursor").join("User").join("settings.json"),
+                home.join(".cursor").join("extensions"),
+                &[local.join("Programs").join("cursor").join("resources").join("app").join("bin").join("cursor.cmd")],
+                &["cursor.cmd", "cursor.exe", "cursor"],
+                &norm_base,
+                models,
+                vsix.as_ref(),
+            ),
+            EditorKind::Windsurf => detect_vscode_family(
+                EditorKind::Windsurf,
+                roaming.join("Windsurf").join("User").join("settings.json"),
+                home.join(".windsurf").join("extensions"),
+                &[local.join("Programs").join("Windsurf").join("bin").join("windsurf.cmd")],
+                &["windsurf.cmd", "windsurf.exe", "windsurf"],
+                &norm_base,
+                models,
+                vsix.as_ref(),
+            ),
+        };
+        out.push(ed);
+    }
+    out
+}
+
+fn detect_opencode(
+    home: &Path,
+    local: &Path,
+    v1_url: &str,
+    models: &[BasaltModelInfo],
+) -> DetectedEditor {
+    let dir = home.join(".config").join("opencode");
+    let jsonc = dir.join("opencode.jsonc");
+    let json = dir.join("opencode.json");
+    let config_path = if jsonc.exists() || !json.exists() { jsonc } else { json };
+    let config_exists = config_path.exists();
+
+    let desktop_cli = local
+        .join("Programs")
+        .join("ai.opencode.desktop")
+        .join("resources")
+        .join("opencode-cli.exe");
+    let cli_path = if desktop_cli.is_file() {
+        Some(desktop_cli)
+    } else {
+        find_in_path(&["opencode-cli.exe", "opencode.exe", "opencode.cmd", "opencode"])
+    };
+    let app_dir_exists = local.join("Programs").join("ai.opencode.desktop").is_dir();
+    let detected = config_exists || cli_path.is_some() || app_dir_exists;
+
+    let mut details = Vec::new();
+    if app_dir_exists {
+        details.push("Desktop app");
+    } else if cli_path.is_some() {
+        details.push("CLI");
+    }
+    if config_exists {
+        details.push("opencode.jsonc");
+    }
+
+    let mut configured_url = None;
+    let mut configured_default = None;
+    let mut listed_models = Vec::new();
+    let mut status = if detected {
+        EditorSyncStatus::NotConfigured
+    } else {
+        EditorSyncStatus::NotDetected
+    };
+
+    if config_exists {
+        if let Ok(raw) = fs::read_to_string(&config_path) {
+            if let Ok(val) = parse_jsonc(&raw) {
+                configured_default = val.get("model").and_then(|v| v.as_str()).map(String::from);
+                if let Some(basalt) = val.get("providers").and_then(|p| p.get("basalt")) {
+                    configured_url = basalt
+                        .get("settings")
+                        .and_then(|s| s.get("baseURL"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    if let Some(mobj) = basalt.get("models").and_then(|m| m.as_object()) {
+                        for k in mobj.keys() {
+                            listed_models.push(k.clone());
+                        }
+                    }
+                    let (missing, stale) = compute_model_diff(models, &listed_models);
+                    status = if urls_match(configured_url.as_deref(), v1_url)
+                        && missing.is_empty()
+                        && stale.is_empty()
+                    {
+                        EditorSyncStatus::Synced
+                    } else {
+                        EditorSyncStatus::OutOfSync
+                    };
+                }
+            }
+        }
+    }
+
+    let (missing_models, stale_models) = if status == EditorSyncStatus::NotConfigured || status == EditorSyncStatus::NotDetected {
+        (models.iter().map(|m| m.id.clone()).collect(), Vec::new())
+    } else {
+        compute_model_diff(models, &listed_models)
+    };
+
+    DetectedEditor {
+        kind: EditorKind::OpenCode,
+        detected,
+        detection_details: if details.is_empty() { "Not installed".into() } else { details.join(" + ") },
+        config_path,
+        config_exists,
+        status,
+        configured_url,
+        configured_default_model: configured_default,
+        listed_models,
+        dynamic_model_discovery: false,
+        missing_models,
+        stale_models,
+        extension_installed: None,
+        vsix_available: None,
+        cli_path,
+        note: Some("Preserves permissions, policies, MCP servers, Strata provider, and JSONC comments.".into()),
+        warning: None,
+    }
+}
+
+fn detect_zed(
+    roaming: &Path,
+    local: &Path,
+    base_url: &str,
+    models: &[BasaltModelInfo],
+) -> DetectedEditor {
+    let config_path = roaming.join("Zed").join("settings.json");
+    let config_exists = config_path.exists();
+    let app_exe = local.join("Programs").join("Zed").join("Zed.exe");
+    let cli_path = if app_exe.is_file() {
+        Some(app_exe)
+    } else {
+        find_in_path(&["zed.exe", "zed"])
+    };
+    let detected = config_exists || cli_path.is_some() || local.join("Programs").join("Zed").is_dir();
+
+    let mut details = Vec::new();
+    if cli_path.is_some() || local.join("Programs").join("Zed").is_dir() {
+        details.push("Zed.exe");
+    }
+    if config_exists {
+        details.push("settings.json");
+    }
+
+    let mut configured_url = None;
+    let mut configured_default = None;
+    let mut listed_models = Vec::new();
+    let mut status = if detected {
+        EditorSyncStatus::NotConfigured
+    } else {
+        EditorSyncStatus::NotDetected
+    };
+
+    if config_exists {
+        if let Ok(raw) = fs::read_to_string(&config_path) {
+            if let Ok(val) = parse_jsonc(&raw) {
+                if let Some(dm) = val.get("agent").and_then(|a| a.get("default_model")) {
+                    let prov = dm.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                    let mdl = dm.get("model").and_then(|v| v.as_str()).unwrap_or("");
+                    if !mdl.is_empty() {
+                        configured_default = Some(if prov.is_empty() {
+                            mdl.to_string()
+                        } else {
+                            format!("{prov}/{mdl}")
+                        });
+                    }
+                }
+                if let Some(lc) = val.get("language_models").and_then(|lm| lm.get("llama.cpp")) {
+                    configured_url = lc.get("api_url").and_then(|v| v.as_str()).map(String::from);
+                    if let Some(arr) = lc.get("available_models").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                                listed_models.push(name.to_string());
+                            }
+                        }
+                    }
+                    let (missing, stale) = compute_model_diff(models, &listed_models);
+                    status = if urls_match(configured_url.as_deref(), base_url)
+                        && missing.is_empty()
+                        && stale.is_empty()
+                    {
+                        EditorSyncStatus::Synced
+                    } else {
+                        EditorSyncStatus::OutOfSync
+                    };
+                }
+            }
+        }
+    }
+
+    let (missing_models, stale_models) = if status == EditorSyncStatus::NotConfigured || status == EditorSyncStatus::NotDetected {
+        (models.iter().map(|m| m.id.clone()).collect(), Vec::new())
+    } else {
+        compute_model_diff(models, &listed_models)
+    };
+
+    DetectedEditor {
+        kind: EditorKind::Zed,
+        detected,
+        detection_details: if details.is_empty() { "Not installed".into() } else { details.join(" + ") },
+        config_path,
+        config_exists,
+        status,
+        configured_url,
+        configured_default_model: configured_default,
+        listed_models,
+        dynamic_model_discovery: false,
+        missing_models,
+        stale_models,
+        extension_installed: None,
+        vsix_available: None,
+        cli_path,
+        note: Some("Configures language_models[\"llama.cpp\"] while keeping openai_compatible (e.g. Strata) and agent_servers intact.".into()),
+        warning: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_vscode_family(
+    kind: EditorKind,
+    config_path: PathBuf,
+    ext_root: PathBuf,
+    candidate_clis: &[PathBuf],
+    path_names: &[&str],
+    base_url: &str,
+    models: &[BasaltModelInfo],
+    vsix: Option<&PathBuf>,
+) -> DetectedEditor {
+    let config_exists = config_path.exists();
+    let cli_path = candidate_clis
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .or_else(|| find_in_path(path_names));
+    let ext_installed = find_basalt_vscode_ext(&ext_root);
+    let detected = config_exists || cli_path.is_some() || ext_installed.is_some();
+
+    let mut details = Vec::new();
+    if cli_path.is_some() {
+        details.push("CLI found");
+    }
+    if config_exists {
+        details.push("settings.json");
+    }
+    if let Some(ref ext) = ext_installed {
+        details.push(ext.as_str());
+    }
+
+    let mut configured_url = None;
+    if config_exists {
+        if let Ok(raw) = fs::read_to_string(&config_path) {
+            if let Ok(val) = parse_jsonc(&raw) {
+                configured_url = val
+                    .get("basalt-copilot.serverUrl")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+            }
+        }
+    }
+
+    let effective_url = configured_url
+        .clone()
+        .or_else(|| ext_installed.as_ref().map(|_| "http://127.0.0.1:8080".to_string()));
+
+    let status = if !detected {
+        EditorSyncStatus::NotDetected
+    } else if ext_installed.is_some() {
+        if urls_match(effective_url.as_deref(), base_url) {
+            EditorSyncStatus::Synced
+        } else {
+            EditorSyncStatus::OutOfSync
+        }
+    } else if configured_url.is_some() {
+        EditorSyncStatus::OutOfSync
+    } else {
+        EditorSyncStatus::NotConfigured
+    };
+
+    let listed_models: Vec<String> = if ext_installed.is_some() {
+        models.iter().map(|m| m.id.clone()).collect()
+    } else {
+        Vec::new()
+    };
+
+    let note = if let Some(ref ext) = ext_installed {
+        Some(format!(
+            "Extension {ext} auto-discovers all Basalt models dynamically from /v1/models into Copilot Chat."
+        ))
+    } else if vsix.is_some() {
+        Some("Basalt Copilot Provider .vsix found in Basalt folder — click Install Extension or Configure to wire Copilot Chat.".into())
+    } else {
+        Some("Install local.basalt-copilot-provider extension (or Continue) to expose Basalt models inside this editor.".into())
+    };
+
+    DetectedEditor {
+        kind,
+        detected,
+        detection_details: if details.is_empty() { "Not installed".into() } else { details.join(" + ") },
+        config_path,
+        config_exists,
+        status,
+        configured_url: effective_url,
+        configured_default_model: None,
+        listed_models,
+        dynamic_model_discovery: ext_installed.is_some(),
+        missing_models: Vec::new(),
+        stale_models: Vec::new(),
+        extension_installed: ext_installed,
+        vsix_available: vsix.cloned(),
+        cli_path,
+        note,
+        warning: None,
+    }
+}
+
+fn detect_hermes(
+    home: &Path,
+    local: &Path,
+    v1_url: &str,
+    models: &[BasaltModelInfo],
+) -> DetectedEditor {
+    let local_cfg = local.join("hermes").join("config.yaml");
+    let home_cfg = home.join(".hermes").join("config.yaml");
+    let config_path = if local_cfg.exists() || !home_cfg.exists() {
+        local_cfg
+    } else {
+        home_cfg
+    };
+    let config_exists = config_path.exists();
+    let local_exe = local.join("hermes").join("bin").join("hermes.exe");
+    let cli_path = if local_exe.is_file() {
+        Some(local_exe)
+    } else {
+        find_in_path(&["hermes.exe", "hermes"])
+    };
+    let detected = config_exists || cli_path.is_some();
+
+    let mut details = Vec::new();
+    if cli_path.is_some() {
+        details.push("hermes.exe");
+    }
+    if config_exists {
+        details.push("config.yaml");
+    }
+
+    let mut configured_url = None;
+    let mut configured_default = None;
+    let mut listed_models = Vec::new();
+    let mut status = if detected {
+        EditorSyncStatus::NotConfigured
+    } else {
+        EditorSyncStatus::NotDetected
+    };
+
+    if config_exists {
+        if let Ok(raw) = fs::read_to_string(&config_path) {
+            let insp = inspect_hermes_yaml(&raw);
+            if let Some(def) = insp.model_default {
+                configured_default = Some(match insp.model_provider {
+                    Some(ref p) if !p.is_empty() => format!("{p}/{def}"),
+                    _ => def,
+                });
+            }
+            if insp.has_basalt_provider {
+                configured_url = insp.provider_base_url.or(insp.model_base_url);
+                listed_models = insp.provider_models;
+                let (missing, stale) = compute_model_diff(models, &listed_models);
+                status = if urls_match(configured_url.as_deref(), v1_url)
+                    && missing.is_empty()
+                    && stale.is_empty()
+                {
+                    EditorSyncStatus::Synced
+                } else {
+                    EditorSyncStatus::OutOfSync
+                };
+            }
+        }
+    }
+
+    let (missing_models, stale_models) = if status == EditorSyncStatus::NotConfigured || status == EditorSyncStatus::NotDetected {
+        (models.iter().map(|m| m.id.clone()).collect(), Vec::new())
+    } else {
+        compute_model_diff(models, &listed_models)
+    };
+
+    DetectedEditor {
+        kind: EditorKind::HermesAgent,
+        detected,
+        detection_details: if details.is_empty() { "Not installed".into() } else { details.join(" + ") },
+        config_path,
+        config_exists,
+        status,
+        configured_url,
+        configured_default_model: configured_default,
+        listed_models,
+        dynamic_model_discovery: false,
+        missing_models,
+        stale_models,
+        extension_installed: None,
+        vsix_available: None,
+        cli_path,
+        note: Some("Surgically updates providers.basalt (with x-session-id affinity) while preserving all YAML comments.".into()),
+        warning: None,
+    }
+}
+
+fn detect_continue(home: &Path, v1_url: &str, models: &[BasaltModelInfo]) -> DetectedEditor {
+    let config_path = home.join(".continue").join("config.json");
+    let config_exists = config_path.exists();
+    let detected = config_exists || home.join(".continue").is_dir();
+
+    let mut configured_url = None;
+    let mut listed_models = Vec::new();
+    let mut status = if detected {
+        EditorSyncStatus::NotConfigured
+    } else {
+        EditorSyncStatus::NotDetected
+    };
+
+    if config_exists {
+        if let Ok(raw) = fs::read_to_string(&config_path) {
+            if let Ok(val) = parse_jsonc(&raw) {
+                if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                        let api_base = item.get("apiBase").and_then(|v| v.as_str()).unwrap_or("");
+                        let api_key = item.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
+                        if title.starts_with("Basalt:")
+                            || api_key == "basalt-local"
+                            || urls_match(Some(api_base), v1_url)
+                        {
+                            if configured_url.is_none() && !api_base.is_empty() {
+                                configured_url = Some(api_base.to_string());
+                            }
+                            if let Some(m) = item.get("model").and_then(|v| v.as_str()) {
+                                listed_models.push(m.to_string());
+                            }
+                        }
+                    }
+                    if !listed_models.is_empty() {
+                        let (missing, stale) = compute_model_diff(models, &listed_models);
+                        status = if urls_match(configured_url.as_deref(), v1_url)
+                            && missing.is_empty()
+                            && stale.is_empty()
+                        {
+                            EditorSyncStatus::Synced
+                        } else {
+                            EditorSyncStatus::OutOfSync
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    let (missing_models, stale_models) = if status == EditorSyncStatus::NotConfigured || status == EditorSyncStatus::NotDetected {
+        (models.iter().map(|m| m.id.clone()).collect(), Vec::new())
+    } else {
+        compute_model_diff(models, &listed_models)
+    };
+
+    DetectedEditor {
+        kind: EditorKind::ContinueExt,
+        detected,
+        detection_details: if config_exists { "~/.continue/config.json".into() } else { "Not installed".into() },
+        config_path,
+        config_exists,
+        status,
+        configured_url,
+        configured_default_model: None,
+        listed_models,
+        dynamic_model_discovery: false,
+        missing_models,
+        stale_models,
+        extension_installed: None,
+        vsix_available: None,
+        cli_path: None,
+        note: Some("Syncs Basalt OpenAI-compatible entries in models[] while keeping non-Basalt models and autocomplete intact.".into()),
+        warning: None,
+    }
+}
+
+fn detect_claude_code(home: &Path, base_url: &str, models: &[BasaltModelInfo]) -> DetectedEditor {
+    let config_path = home.join(".claude").join("settings.json");
+    let config_exists = config_path.exists();
+    let cli_path = find_in_path(&["claude.exe", "claude.cmd", "claude"]);
+    let detected = config_exists || cli_path.is_some();
+
+    let mut details = Vec::new();
+    if cli_path.is_some() {
+        details.push("claude.exe");
+    }
+    if config_exists {
+        details.push("~/.claude/settings.json");
+    }
+
+    let mut configured_url = None;
+    let mut configured_default = None;
+    let mut listed_models = Vec::new();
+    let mut status = if detected {
+        EditorSyncStatus::NotConfigured
+    } else {
+        EditorSyncStatus::NotDetected
+    };
+
+    if config_exists {
+        if let Ok(raw) = fs::read_to_string(&config_path) {
+            if let Ok(val) = parse_jsonc(&raw) {
+                if let Some(env) = val.get("env").and_then(|v| v.as_object()) {
+                    if let Some(u) = env.get("ANTHROPIC_BASE_URL").and_then(|v| v.as_str()) {
+                        configured_url = Some(u.to_string());
+                        for k in [
+                            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                        ] {
+                            if let Some(m) = env.get(k).and_then(|v| v.as_str()) {
+                                if !m.is_empty() && !listed_models.contains(&m.to_string()) {
+                                    listed_models.push(m.to_string());
+                                }
+                            }
+                        }
+                        configured_default = val
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                            .or_else(|| listed_models.first().cloned());
+
+                        let valid_model = listed_models
+                            .iter()
+                            .any(|m| models.iter().any(|bm| bm.id == *m));
+                        status = if urls_match(Some(u), base_url) && (valid_model || models.is_empty()) {
+                            EditorSyncStatus::Synced
+                        } else {
+                            EditorSyncStatus::OutOfSync
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    DetectedEditor {
+        kind: EditorKind::ClaudeCode,
+        detected,
+        detection_details: if details.is_empty() { "Not installed".into() } else { details.join(" + ") },
+        config_path,
+        config_exists,
+        status,
+        configured_url,
+        configured_default_model: configured_default,
+        listed_models,
+        dynamic_model_discovery: false,
+        missing_models: Vec::new(),
+        stale_models: Vec::new(),
+        extension_installed: None,
+        vsix_available: None,
+        cli_path,
+        note: Some("Basalt natively serves Anthropic /v1/messages + count_tokens + session caching.".into()),
+        warning: Some("Configuring Claude Code sets ANTHROPIC_BASE_URL to local Basalt (use 'Remove Basalt' anytime to switch back to Anthropic cloud).".into()),
+    }
+}
+
+fn detect_codex(home: &Path, v1_url: &str, models: &[BasaltModelInfo]) -> DetectedEditor {
+    let config_path = home.join(".codex").join("config.toml");
+    let config_exists = config_path.exists();
+    let cli_path = find_in_path(&["codex.exe", "codex.cmd", "codex"]);
+    let detected = config_exists || cli_path.is_some();
+
+    let mut details = Vec::new();
+    if cli_path.is_some() {
+        details.push("codex CLI");
+    }
+    if config_exists {
+        details.push("~/.codex/config.toml");
+    }
+
+    let mut configured_url = None;
+    let mut configured_default = None;
+    let mut status = if detected {
+        EditorSyncStatus::NotConfigured
+    } else {
+        EditorSyncStatus::NotDetected
+    };
+
+    if config_exists {
+        if let Ok(raw) = fs::read_to_string(&config_path) {
+            let insp = inspect_codex_toml(&raw);
+            configured_default = insp.default_model;
+            if insp.has_basalt_provider {
+                configured_url = insp.basalt_base_url;
+                status = if urls_match(configured_url.as_deref(), v1_url) {
+                    EditorSyncStatus::Synced
+                } else {
+                    EditorSyncStatus::OutOfSync
+                };
+            }
+        }
+    }
+
+    let listed_models = if status == EditorSyncStatus::Synced || status == EditorSyncStatus::OutOfSync {
+        models.iter().map(|m| m.id.clone()).collect()
+    } else {
+        Vec::new()
+    };
+
+    DetectedEditor {
+        kind: EditorKind::CodexCli,
+        detected,
+        detection_details: if details.is_empty() { "Not installed".into() } else { details.join(" + ") },
+        config_path,
+        config_exists,
+        status,
+        configured_url,
+        configured_default_model: configured_default,
+        listed_models,
+        dynamic_model_discovery: true,
+        missing_models: Vec::new(),
+        stale_models: Vec::new(),
+        extension_installed: None,
+        vsix_available: None,
+        cli_path,
+        note: Some("Registers [model_providers.basalt] using Basalt's native OpenAI Responses API (/v1/responses).".into()),
+        warning: None,
+    }
+}
+
