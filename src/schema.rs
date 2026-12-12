@@ -165,8 +165,6 @@ fn is_advanced_flag(key: &str) -> bool {
         || key.starts_with("trace-")
         || key.starts_with("yarn-")
         || key.starts_with("rope-")
-        || key.starts_with("cvec-")
-        || key.starts_with("control-vector")
         || matches!(
             key,
             "exp"
@@ -497,12 +495,18 @@ fn infer_engine_kind(key: &str, arg_token: Option<&str>, choices: &[String], val
     if !choices.is_empty() {
         return SettingKind::Enum;
     }
+    if key == "control-vector" || key == "control-vector-scaled" {
+        return SettingKind::Path;
+    }
+    if key == "cvec-dir" {
+        return SettingKind::String;
+    }
     let Some(tok) = arg_token else {
         return SettingKind::Bool;
     };
     let clean = tok.trim_matches(|c| c == '[' || c == ']');
     let upper = clean.to_ascii_uppercase();
-    if upper == "DIR" || key.ends_with("-dir") {
+    if upper == "DIR" || (key.ends_with("-dir") && key != "cvec-dir") {
         SettingKind::Dir
     } else if upper == "FILE" || upper == "PATH" || upper == "P" || key.contains("profile") || key.contains("vector") || key.ends_with("-log") {
         SettingKind::Path
@@ -677,14 +681,23 @@ pub fn parse_engine_flags(
         }
         let kind = infer_engine_kind(&key, pf.arg_token.as_deref(), &pf.choices, value_forms);
         let category = infer_category(&key, SettingScope::Engine);
+        let mut help = pf.help;
+        let mut default_hint = extract_default_from_help(&help);
+        if key == "control-vector" && help.is_empty() {
+            help = "Control vector GGUF on the residual stream at scale 1.0 (llama.cpp format).".into();
+        } else if key == "cvec-dir" && default_hint.is_empty() {
+            default_hint = "per-layer".into();
+        } else if key == "cvec-mode" && default_hint.is_empty() {
+            default_hint = "add".into();
+        }
         specs.push(SettingSpec {
             key: key.clone(),
             scope: SettingScope::Engine,
             kind,
             choices: pf.choices,
-            default_hint: extract_default_from_help(&pf.help),
+            default_hint,
             category,
-            help: pf.help,
+            help,
             advanced: is_advanced_flag(&key),
         });
     }
@@ -936,6 +949,35 @@ mod tests {
         assert_eq!(docs["max-context"].category, "Context & KV cache".replace("&", "and"));
         assert_eq!(docs["max-context"].default_hint, "8192");
         assert_eq!(docs["kv"].description, "KV storage.");
+    }
+
+    #[test]
+    fn control_vector_flags_are_first_class_and_typed_correctly() {
+        let list_flags = "--control-vector --control-vector-scaled --control-vector-layer-range --cvec-mode --cvec-dir";
+        let help = r#"  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's
+                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)
+  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)
+  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit
+  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)
+"#;
+        let mut vf = HashMap::new();
+        vf.insert("control-vector-layer-range".to_string(), vec!["start".into(), "end".into()]);
+
+        let (_total, specs) = parse_engine_flags(list_flags, help, &vf);
+        for key in ["control-vector", "control-vector-scaled", "control-vector-layer-range", "cvec-mode", "cvec-dir"] {
+            let s = specs.iter().find(|x| x.key == key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!(!s.advanced, "{key} should be visible by default");
+            assert_eq!(s.category, "Control vectors");
+        }
+        assert_eq!(specs.iter().find(|x| x.key == "control-vector").unwrap().kind, SettingKind::Path);
+        assert_eq!(specs.iter().find(|x| x.key == "control-vector-scaled").unwrap().kind, SettingKind::Path);
+        assert_eq!(specs.iter().find(|x| x.key == "control-vector-layer-range").unwrap().kind, SettingKind::Pair);
+        let mode = specs.iter().find(|x| x.key == "cvec-mode").unwrap();
+        assert_eq!(mode.kind, SettingKind::Enum);
+        assert_eq!(mode.choices, vec!["add", "project"]);
+        let dir = specs.iter().find(|x| x.key == "cvec-dir").unwrap();
+        assert_eq!(dir.kind, SettingKind::String);
+        assert_eq!(dir.default_hint, "per-layer");
     }
 
     #[test]
