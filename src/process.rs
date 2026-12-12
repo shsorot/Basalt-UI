@@ -743,13 +743,27 @@ impl ProcessManager {
     }
 
     pub fn refresh_git_and_toolchain(&self, root: PathBuf, do_fetch: bool) {
+        if do_fetch && self.build_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let info_arc = self.git_info.clone();
         let logs = self.build_logs.clone();
         let status = self.build_status.clone();
+        let running = self.build_running.clone();
+        let pid_arc = self.build_pid.clone();
         thread::spawn(move || {
             if do_fetch {
                 *status.lock().unwrap() = "Fetching origin...".to_string();
-                let _ = run_cmd_capture(&root, "git", &["-c", "http.sslBackend=openssl", "fetch", "origin"]);
+                let ts = Local::now().format("%H:%M:%S");
+                push_log(&logs, format!("[{ts}] === git fetch origin ==="), 1500);
+                let _ = spawn_and_stream(
+                    &root,
+                    "git",
+                    &["-c", "http.sslBackend=openssl", "fetch", "origin"],
+                    &pid_arc,
+                    &logs,
+                );
+                pid_arc.store(0, Ordering::SeqCst);
             }
 
             let mut gi = GitInfo::default();
@@ -805,6 +819,7 @@ impl ProcessManager {
                     1500,
                 );
                 *status.lock().unwrap() = "Ready".to_string();
+                running.store(false, Ordering::SeqCst);
             }
 
             *info_arc.lock().unwrap() = gi;
@@ -858,6 +873,11 @@ impl ProcessManager {
     }
 
     pub fn set_remote_url(&self, root: PathBuf, new_url: String) {
+        if self.build_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let running = self.build_running.clone();
+        let pid_arc = self.build_pid.clone();
         let info_arc = self.git_info.clone();
         let logs = self.build_logs.clone();
         let status = self.build_status.clone();
@@ -865,15 +885,23 @@ impl ProcessManager {
             let trimmed = new_url.trim().to_string();
             if trimmed.is_empty() {
                 *status.lock().unwrap() = "Git URL cannot be empty".into();
+                running.store(false, Ordering::SeqCst);
                 return;
             }
+            *status.lock().unwrap() = "Updating git origin...".into();
             let ts = Local::now().format("%H:%M:%S");
             let ok = run_cmd_capture(&root, "git", &["remote", "set-url", "origin", &trimmed]).is_some()
                 || run_cmd_capture(&root, "git", &["remote", "add", "origin", &trimmed]).is_some();
             if ok {
                 let _ = run_cmd_capture(&root, "git", &["config", "http.sslBackend", "openssl"]);
-                let _ = run_cmd_capture(&root, "git", &["-c", "http.sslBackend=openssl", "fetch", "origin"]);
-                push_log(&logs, format!("[{ts}] Updated origin -> {trimmed} and fetched."), 1500);
+                push_log(&logs, format!("[{ts}] === Switched origin -> {trimmed}; fetching... ==="), 1500);
+                let _ = spawn_and_stream(
+                    &root,
+                    "git",
+                    &["-c", "http.sslBackend=openssl", "fetch", "origin"],
+                    &pid_arc,
+                    &logs,
+                );
                 let mut gi = info_arc.lock().unwrap().clone();
                 gi.remote_url = trimmed;
                 if let Some(b) = run_cmd_capture(&root, "git", &["rev-list", "--count", "HEAD..@{u}"]) {
@@ -885,6 +913,8 @@ impl ProcessManager {
                 push_log(&logs, format!("[{ts}] Failed to update git origin to {trimmed}"), 1500);
                 *status.lock().unwrap() = "Failed to set origin".into();
             }
+            pid_arc.store(0, Ordering::SeqCst);
+            running.store(false, Ordering::SeqCst);
         });
     }
 
@@ -1026,6 +1056,36 @@ impl ProcessManager {
                     running.store(false, Ordering::SeqCst);
                     return;
                 }
+                // Refresh git commit / behind count immediately after pull
+                let mut gi = info_arc.lock().unwrap().clone();
+                if let Some(c) = run_cmd_capture(&root, "git", &["rev-parse", "--short", "HEAD"]) {
+                    gi.commit = c.trim().to_string();
+                }
+                if let Some(s) = run_cmd_capture(&root, "git", &["log", "-1", "--pretty=%s"]) {
+                    gi.subject = s.trim().to_string();
+                }
+                if let Some(b) = run_cmd_capture(&root, "git", &["rev-list", "--count", "HEAD..@{u}"]) {
+                    gi.behind = b.trim().parse::<usize>().ok();
+                }
+                *info_arc.lock().unwrap() = gi;
+            }
+
+            // Refuse to overwrite bin\basalt.exe if a Basalt process is currently running (avoids MSVC LNK1104)
+            let running_basalt = list_basalt_os_processes();
+            if !running_basalt.is_empty() {
+                let pids: Vec<String> = running_basalt.iter().map(|(p, _)| p.to_string()).collect();
+                push_log(
+                    &logs,
+                    format!(
+                        "ERROR: Stop running Basalt instance(s) first (PID: {}) — Windows locks bin\\basalt.exe during linking.",
+                        pids.join(", ")
+                    ),
+                    1500,
+                );
+                *status.lock().unwrap() = "Stop Basalt before building".to_string();
+                pid_arc.store(0, Ordering::SeqCst);
+                running.store(false, Ordering::SeqCst);
+                return;
             }
 
             let cuda13 = match detect_cuda13_root() {

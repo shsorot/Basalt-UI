@@ -2,80 +2,138 @@
 
 mod api;
 mod config_mgr;
+mod convert;
+mod editors;
 mod hf;
 mod icon_art;
+mod prereqs;
 mod process;
+mod schema;
 mod theme;
+mod ui_convert;
+mod ui_editors;
+mod ui_models_hf;
+mod ui_monitor;
+mod ui_prereqs;
+mod ui_settings;
 
 use api::{post_control_async, spawn_poller, TelemetryState};
 use config_mgr::{
-    create_backup, install_model_into_config, list_backups, load_basalt_config_raw, load_prefs,
-    restore_backup, save_basalt_config_raw, save_prefs, BackupEntry, UiPrefs,
-    OFFICIAL_BASALT_REPO,
+    list_backups, load_basalt_config_raw, load_prefs, save_prefs, BackupEntry, UiPrefs,
 };
-use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
+use convert::{
+    inspect_checkpoint_dir, inspect_gguf_file, ConvertManager, ConvertMode, ConvertRequest,
+    DetectedArch, SourceInspection,
+};
+use editors::{
+    detect_editors, extract_basalt_models, BasaltModelInfo, ConfigureOptions, DetectedEditor,
+    EditorSyncStatus,
+};
+use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use hf::{list_local_basalt_files, HfManager};
+use prereqs::PrereqManager;
 use process::ProcessManager;
-use serde_json::json;
-use std::path::{Path, PathBuf};
+use schema::SchemaManager;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{
     accent_button, apply_basalt_theme, draw_area_chart, draw_bar4, draw_basalt_mark,
-    draw_hex_expert_map, draw_hex_swatch, heat_at, HexCell, ACCENT, ACCENT_LINE, BASALT_700,
-    BASALT_900, BASALT_950, ERR, FG, FG_2, FG_3, LINE, LINE_SOFT, OK, T_CPU, T_PEER, T_SSD,
-    T_VRAM, WARN,
+    draw_hex_expert_map, draw_hex_swatch, heat_at, HexCell, ACCENT, BASALT_700, BASALT_950, ERR,
+    FG, FG_2, FG_3, LINE, LINE_SOFT, OK, T_CPU, T_PEER, T_SSD, T_VRAM, WARN,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+pub(crate) enum Tab {
     Monitor,
     Logs,
     ModelsHf,
+    Convert,
+    Editors,
     BuildGit,
     Settings,
 }
 
-struct BasaltUiApp {
-    prefs: UiPrefs,
-    base_url_shared: Arc<Mutex<String>>,
-    port_shared: Arc<Mutex<u16>>,
-    telemetry: Arc<Mutex<TelemetryState>>,
-    proc_mgr: ProcessManager,
-    hf: HfManager,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsSubTab {
+    EngineShared,
+    Models,
+    Server,
+    RawJson,
+    PrefsBackups,
+}
 
-    active_tab: Tab,
-    toast: Option<(String, Color32, Instant)>,
+pub(crate) struct BasaltUiApp {
+    pub(crate) prefs: UiPrefs,
+    pub(crate) base_url_shared: Arc<Mutex<String>>,
+    pub(crate) port_shared: Arc<Mutex<u16>>,
+    pub(crate) telemetry: Arc<Mutex<TelemetryState>>,
+    pub(crate) proc_mgr: ProcessManager,
+    pub(crate) hf: HfManager,
+    pub(crate) schema_mgr: SchemaManager,
+
+    pub(crate) active_tab: Tab,
+    pub(crate) toast: Option<(String, Color32, Instant)>,
 
     // Logs tab
-    log_warnings_only: bool,
-    log_filter: String,
-    log_follow: bool,
+    pub(crate) log_warnings_only: bool,
+    pub(crate) log_filter: String,
+    pub(crate) log_follow: bool,
 
     // HF / Models tab
-    hf_query: String,
-    hf_basalt_only: bool,
-    hf_sort: String,
-    local_models: Vec<(String, u64)>,
-    install_filename: String,
-    install_alias: String,
-    install_max_ctx: u64,
-    install_max_running: u64,
-    install_kv: String,
-    install_ple_io: String,
-    install_ram_budget_gib: u64,
+    pub(crate) hf_query: String,
+    pub(crate) hf_basalt_only: bool,
+    pub(crate) hf_sort: String,
+    pub(crate) local_models: Vec<(String, u64)>,
+    pub(crate) install_filename: String,
+    pub(crate) install_alias: String,
+    pub(crate) install_max_ctx: u64,
+    pub(crate) install_max_running: u64,
+    pub(crate) install_kv: String,
+    pub(crate) install_ple_io: String,
+    pub(crate) install_ram_budget_gib: u64,
 
-    // Settings & Backups tab
-    config_editor: String,
-    config_dirty: bool,
-    backup_label: String,
-    backup_include_companions: bool,
-    restore_companions: bool,
-    backups: Vec<BackupEntry>,
+    // Settings & Backups tab (dynamic programmatic schema + Raw JSON)
+    pub(crate) settings_subtab: SettingsSubTab,
+    pub(crate) settings_search: String,
+    pub(crate) settings_category: String,
+    pub(crate) settings_modified_only: bool,
+    pub(crate) settings_show_advanced: bool,
+    pub(crate) selected_model_idx: usize,
+    pub(crate) config_editor: String,
+    pub(crate) config_value: Option<Value>,
+    pub(crate) config_dirty: bool,
+    pub(crate) backup_label: String,
+    pub(crate) backup_include_companions: bool,
+    pub(crate) restore_companions: bool,
+    pub(crate) backups: Vec<BackupEntry>,
 
-    // Timing
-    last_local_scan: Instant,
-    initial_hf_loaded: bool,
+    // Timing & background transition tracking
+    pub(crate) last_local_scan: Instant,
+    pub(crate) initial_hf_loaded: bool,
+    pub(crate) prev_build_running: bool,
+
+    // Editors & Agents tab
+    pub(crate) editor_models: Vec<BasaltModelInfo>,
+    pub(crate) editor_known_model_ids: HashSet<String>,
+    pub(crate) editor_selected_models: HashSet<String>,
+    pub(crate) editor_default_model: String,
+    pub(crate) editor_set_as_default: bool,
+    pub(crate) editor_show_undetected: bool,
+    pub(crate) editor_api_key: String,
+    pub(crate) detected_editors: Vec<DetectedEditor>,
+
+    // Prerequisites checker (startup + Build & Git / Convert)
+    pub(crate) prereqs: PrereqManager,
+    pub(crate) prereq_banner_dismissed: bool,
+    pub(crate) prereq_panel_expanded: bool,
+
+    // SafeTensors / GGUF / EXL3 -> .basalt Converter tab
+    pub(crate) converter: ConvertManager,
+    pub(crate) conv_req: ConvertRequest,
+    pub(crate) conv_insp: SourceInspection,
 }
 
 impl BasaltUiApp {
@@ -92,10 +150,20 @@ impl BasaltUiApp {
         proc_mgr.spawn_instance_scanner(port_shared.clone(), base_url_shared.clone());
         let root = PathBuf::from(&prefs.basalt_root);
         proc_mgr.refresh_git_and_toolchain(root.clone(), false);
+        let schema_mgr = SchemaManager::default();
+        schema_mgr.refresh(root.clone());
+        let prereqs = PrereqManager::default();
+        prereqs.refresh(root.clone());
 
         let config_editor = load_basalt_config_raw(&root).unwrap_or_else(|e| format!("// {e}"));
+        let config_value = serde_json::from_str::<Value>(&config_editor).ok();
         let backups = list_backups(&root);
         let local_models = list_local_basalt_files(&root.join("models"));
+        let editor_models = extract_basalt_models(config_value.as_ref(), None);
+        let editor_known_model_ids: HashSet<String> = editor_models.iter().map(|m| m.id.clone()).collect();
+        let editor_selected_models = editor_known_model_ids.clone();
+        let editor_default_model = editor_models.first().map(|m| m.id.clone()).unwrap_or_default();
+        let detected_editors = detect_editors(&root, &prefs.server_url, &editor_models);
 
         Self {
             prefs,
@@ -104,6 +172,7 @@ impl BasaltUiApp {
             telemetry,
             proc_mgr,
             hf: HfManager::default(),
+            schema_mgr,
             active_tab: Tab::Monitor,
             toast: None,
             log_warnings_only: false,
@@ -120,7 +189,14 @@ impl BasaltUiApp {
             install_kv: "int8".to_string(),
             install_ple_io: "direct".to_string(),
             install_ram_budget_gib: 0,
+            settings_subtab: SettingsSubTab::EngineShared,
+            settings_search: String::new(),
+            settings_category: "All".to_string(),
+            settings_modified_only: false,
+            settings_show_advanced: false,
+            selected_model_idx: 0,
             config_editor,
+            config_value,
             config_dirty: false,
             backup_label: String::new(),
             backup_include_companions: true,
@@ -128,39 +204,154 @@ impl BasaltUiApp {
             backups,
             last_local_scan: Instant::now(),
             initial_hf_loaded: false,
+            prev_build_running: false,
+            editor_models,
+            editor_known_model_ids,
+            editor_selected_models,
+            editor_default_model,
+            editor_set_as_default: false,
+            editor_show_undetected: false,
+            editor_api_key: "basalt-local".to_string(),
+            detected_editors,
+            prereqs,
+            prereq_banner_dismissed: false,
+            prereq_panel_expanded: false,
+            converter: ConvertManager::default(),
+            conv_req: ConvertRequest::default(),
+            conv_insp: SourceInspection::default(),
         }
     }
 
-    fn root_path(&self) -> PathBuf {
+    pub(crate) fn sync_editor_from_value(&mut self) {
+        if let Some(val) = &self.config_value {
+            if let Ok(pretty) = serde_json::to_string_pretty(val) {
+                self.config_editor = pretty + "\n";
+                self.config_dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn load_editor_text(&mut self, raw: String) {
+        self.config_value = serde_json::from_str::<Value>(&raw).ok();
+        self.config_editor = raw;
+        self.config_dirty = false;
+        let status = self.telemetry.lock().ok().and_then(|t| t.status.clone());
+        self.refresh_editors(status.as_ref());
+    }
+
+    pub(crate) fn refresh_editors(&mut self, status: Option<&api::V1Status>) {
+        let root = self.root_path();
+        self.editor_models = extract_basalt_models(self.config_value.as_ref(), status);
+        // Auto-select newly added models while respecting manual unchecks
+        let current_ids: HashSet<String> = self.editor_models.iter().map(|m| m.id.clone()).collect();
+        for id in &current_ids {
+            if !self.editor_known_model_ids.contains(id) {
+                self.editor_selected_models.insert(id.clone());
+            }
+        }
+        self.editor_selected_models.retain(|id| current_ids.contains(id));
+        self.editor_known_model_ids = current_ids;
+        if self.editor_default_model.is_empty()
+            || !self.editor_models.iter().any(|m| m.id == self.editor_default_model)
+        {
+            self.editor_default_model = self
+                .editor_models
+                .first()
+                .map(|m| m.id.clone())
+                .unwrap_or_default();
+        }
+        self.detected_editors = detect_editors(&root, &self.prefs.server_url, &self.editor_models);
+    }
+
+    pub(crate) fn current_configure_options(&self) -> ConfigureOptions {
+        let selected: Vec<BasaltModelInfo> = self
+            .editor_models
+            .iter()
+            .filter(|m| self.editor_selected_models.contains(&m.id))
+            .cloned()
+            .collect();
+        let default_model = if !self.editor_default_model.is_empty()
+            && selected.iter().any(|m| m.id == self.editor_default_model)
+        {
+            Some(self.editor_default_model.clone())
+        } else {
+            selected.first().map(|m| m.id.clone())
+        };
+        ConfigureOptions {
+            base_url: self.prefs.server_url.clone(),
+            models: selected,
+            default_model,
+            set_as_default: self.editor_set_as_default,
+            api_key: self.editor_api_key.clone(),
+        }
+    }
+
+    pub(crate) fn root_path(&self) -> PathBuf {
         PathBuf::from(self.prefs.basalt_root.trim())
     }
 
-    fn server_port(&self) -> u16 {
+    pub(crate) fn server_port(&self) -> u16 {
         parse_port(&self.prefs.server_url)
     }
 
-    fn notify(&mut self, msg: impl Into<String>, color: Color32) {
+    pub(crate) fn notify(&mut self, msg: impl Into<String>, color: Color32) {
         self.toast = Some((msg.into(), color, Instant::now()));
     }
 
-    fn refresh_local_files(&mut self) {
+    pub(crate) fn refresh_local_files(&mut self) {
         let root = self.root_path();
         self.local_models = list_local_basalt_files(&root.join("models"));
         self.backups = list_backups(&root);
         self.last_local_scan = Instant::now();
     }
 
-    fn apply_new_basalt_root(&mut self, new_root: PathBuf) {
+    pub(crate) fn apply_new_basalt_root(&mut self, new_root: PathBuf) {
         self.prefs.basalt_root = new_root.display().to_string();
         save_prefs(&self.prefs);
-        self.config_editor = load_basalt_config_raw(&new_root).unwrap_or_else(|e| format!("// {e}"));
-        self.config_dirty = false;
+        let raw = load_basalt_config_raw(&new_root).unwrap_or_else(|e| format!("// {e}"));
+        self.load_editor_text(raw);
         self.refresh_local_files();
         self.proc_mgr.refresh_git_and_toolchain(new_root.clone(), false);
+        self.schema_mgr.refresh(new_root.clone());
+        self.prereqs.refresh(new_root.clone());
+        self.prereq_banner_dismissed = false;
         self.notify(format!("Basalt path set to {}", new_root.display()), OK);
     }
 
-    fn prefill_install_form(&mut self, filename: &str, size_bytes: u64) {
+    pub(crate) fn inspect_convert_source(&mut self) {
+        let p = PathBuf::from(self.conv_req.source_path.trim());
+        self.conv_insp = match self.conv_req.mode {
+            ConvertMode::Checkpoint | ConvertMode::Exl3 => inspect_checkpoint_dir(&p),
+            ConvertMode::Gguf => inspect_gguf_file(&p),
+            ConvertMode::Utility => SourceInspection::default(),
+        };
+        self.conv_req.detected_arch = self.conv_insp.arch.unwrap_or(DetectedArch::Unknown);
+        if self.conv_insp.precision_hint == "EXL3" && self.conv_req.mode == ConvertMode::Checkpoint {
+            self.conv_req.mode = ConvertMode::Exl3;
+        }
+        // Auto-suggest output filename inside <Basalt>\models\ when empty or default
+        let stem = p
+            .file_stem()
+            .or_else(|| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches("-00001-of-00002")
+            .trim_end_matches("-00001-of-00003")
+            .trim_end_matches("-00001-of-00004")
+            .to_string();
+        if !stem.is_empty() {
+            if self.conv_req.out_path.trim().is_empty() {
+                let out = self.root_path().join("models").join(format!("{stem}.basalt"));
+                self.conv_req.out_path = out.display().to_string();
+            }
+            if self.conv_req.model_name.trim().is_empty() {
+                self.conv_req.model_name = stem;
+            }
+        }
+    }
+
+    pub(crate) fn prefill_install_form(&mut self, filename: &str, size_bytes: u64) {
         self.install_filename = filename.to_string();
         let stem = filename.strip_suffix(".basalt").unwrap_or(filename);
         self.install_alias = stem.to_string();
@@ -295,14 +486,13 @@ impl BasaltUiApp {
                         ui.add_space(10.0);
 
                         let (state_text, state_col, load_pct) = compute_state_badge(snap, managed, attached_pid);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(state_text).monospace().size(13.0).strong().color(state_col));
-                            if let Some(pct) = load_pct {
-                                ui.allocate_ui(Vec2::new(100.0, 4.0), |ui| {
-                                    draw_bar4(ui, (pct / 100.0) as f32, WARN);
-                                });
-                            }
-                        });
+                        if let Some(pct) = load_pct {
+                            ui.allocate_ui(Vec2::new(84.0, 6.0), |ui| {
+                                draw_bar4(ui, (pct / 100.0) as f32, WARN);
+                            });
+                            ui.add_space(6.0);
+                        }
+                        ui.label(RichText::new(state_text).monospace().size(13.0).strong().color(state_col));
                     });
                 });
             });
@@ -495,12 +685,33 @@ impl BasaltUiApp {
             .inner_margin(egui::Margin::symmetric(18, 0))
             .stroke(Stroke::new(1.0_f32, LINE))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let out_of_sync_editors = self
+                        .detected_editors
+                        .iter()
+                        .filter(|e| e.detected && e.status == EditorSyncStatus::OutOfSync)
+                        .count();
+                    let editors_label = if out_of_sync_editors > 0 {
+                        format!("Editors ({out_of_sync_editors} sync)")
+                    } else {
+                        "Editors".to_string()
+                    };
+                    let conv_busy = self.converter.running.load(Ordering::SeqCst);
+                    let missing_prereqs = self.prereqs.report.lock().unwrap().total_missing_required();
+                    let build_label = if build_busy {
+                        "Build & Git (Running)".into()
+                    } else if missing_prereqs > 0 {
+                        format!("Build & Git ({missing_prereqs} missing)")
+                    } else {
+                        "Build & Git".into()
+                    };
                     let tabs = [
                         (Tab::Monitor, "Monitor".to_string(), None),
                         (Tab::Logs, format!("Logs ({log_count})"), None),
                         (Tab::ModelsHf, if dl_active { "Models · HF (DL)".into() } else { "Models · HF".into() }, if dl_active { Some(ACCENT) } else { None }),
-                        (Tab::BuildGit, if build_busy { "Build & Git (Running)".into() } else { "Build & Git".into() }, if build_busy { Some(WARN) } else { None }),
+                        (Tab::Convert, if conv_busy { "Convert (Running)".into() } else { "Convert".into() }, if conv_busy { Some(ACCENT) } else { None }),
+                        (Tab::Editors, editors_label, if out_of_sync_editors > 0 { Some(WARN) } else { None }),
+                        (Tab::BuildGit, build_label, if build_busy || missing_prereqs > 0 { Some(WARN) } else { None }),
                         (Tab::Settings, if self.config_dirty { "Settings & Backups *".into() } else { "Settings & Backups".into() }, None),
                     ];
                     for (t, label, badge_col) in tabs {
@@ -526,6 +737,12 @@ impl BasaltUiApp {
                                 self.hf.search(self.hf_query.clone(), self.hf_basalt_only, &self.hf_sort);
                                 self.refresh_local_files();
                             }
+                            if t == Tab::Convert {
+                                self.refresh_local_files();
+                            }
+                            if t == Tab::Editors {
+                                self.refresh_editors(snap.status.as_ref());
+                            }
                             if t == Tab::Settings {
                                 self.refresh_local_files();
                             }
@@ -545,890 +762,6 @@ impl BasaltUiApp {
                     });
                 });
             });
-    }
-
-    fn render_monitor_tab(&mut self, ui: &mut egui::Ui, snap: &TelemetryState) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if let Some(svc) = &snap.foreign_service {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(WARN.r(), WARN.g(), WARN.b(), 26))
-                    .stroke(Stroke::new(1.0_f32, WARN))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Port {} is serving '{svc}' (not Basalt). Basalt-UI will not attach to or stop it.",
-                                self.server_port()
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(WARN),
-                        );
-                    });
-                ui.add_space(6.0);
-            }
-            ui.columns(2, |cols| {
-                // Hardware card
-                cols[0].group(|ui| {
-                    ui.label(RichText::new("HARDWARE").monospace().size(11.5).strong().color(FG_2));
-                    ui.add_space(4.0);
-                    if let Some(mach) = snap.status.as_ref().and_then(|s| s.machine.as_ref()) {
-                        if let Some(g) = &mach.gpu {
-                            let frac = if g.total_mib > 0.0 { (g.used_mib / g.total_mib) as f32 } else { 0.0 };
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&g.name).strong().color(FG));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(RichText::new(format!("{:.0}°C · {:.0}W · {:.0}% util", g.temp_c, g.power_w, g.util_pct)).monospace().size(12.0).color(FG_2));
-                                });
-                            });
-                            ui.label(RichText::new(format!("VRAM  {:.0} / {:.0} MiB ({:.0}%)", g.used_mib, g.total_mib, frac * 100.0)).monospace().size(12.0).color(FG_2));
-                            draw_bar4(ui, frac, if frac > 0.92 { ACCENT } else { T_VRAM });
-                            ui.add_space(6.0);
-                        }
-                        if let Some(r) = &mach.ram {
-                            let frac = if r.total_gib > 0.0 { (r.used_gib / r.total_gib) as f32 } else { 0.0 };
-                            ui.label(RichText::new(format!("RAM   {:.1} / {:.1} GiB ({:.0}%)", r.used_gib, r.total_gib, frac * 100.0)).monospace().size(12.0).color(FG_2));
-                            draw_bar4(ui, frac, if frac > 0.90 { WARN } else { glass_or_cpu() });
-                        }
-                    } else {
-                        ui.label(RichText::new("Start Basalt to view live GPU / RAM telemetry.").color(FG_3));
-                    }
-
-                    if let Some(ctx) = snap.status.as_ref().and_then(|s| s.context.as_ref()) {
-                        ui.add_space(8.0);
-                        let ceil = ctx.elastic_kv_ceiling.map(|c| format!(" · elastic ceiling {}K", c / 1024)).unwrap_or_default();
-                        ui.label(RichText::new(format!("Context: {}K native{ceil}", ctx.max_positions / 1024)).monospace().size(12.0).color(FG_3));
-                    }
-                });
-
-                // Slots card
-                cols[1].group(|ui| {
-                    ui.label(RichText::new(format!("SLOTS ({})", snap.slots.len())).monospace().size(11.5).strong().color(FG_2));
-                    ui.add_space(4.0);
-                    if snap.slots.is_empty() {
-                        ui.label(RichText::new("No active slots.").color(FG_3));
-                    } else {
-                        for s in snap.slots.iter().take(8) {
-                            let state = if !s.is_processing { "idle" } else if s.state.as_deref() == Some("prefill") { "reading" } else { "decoding" };
-                            let col = if s.is_processing { ACCENT } else { FG_3 };
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("Slot {}", s.id + 1)).monospace().strong().color(FG));
-                                ui.label(RichText::new(state).monospace().size(11.5).color(col));
-                                if let Some(tok_s) = s.tok_s.filter(|&v| v > 0.0) {
-                                    ui.label(RichText::new(format!("{tok_s:.1} tok/s")).monospace().size(11.5).color(FG_2));
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let acc = if s.drafts_offered > 0 {
-                                        format!(" · acc {}%", (s.drafts_accepted * 100) / s.drafts_offered)
-                                    } else {
-                                        String::new()
-                                    };
-                                    ui.label(RichText::new(format!("{}k / {}k{acc}", s.ctx_used / 1024, s.n_ctx / 1024)).monospace().size(11.5).color(FG_3));
-                                });
-                            });
-                            let frac = if s.n_ctx > 0 { s.ctx_used as f32 / s.n_ctx as f32 } else { 0.0 };
-                            draw_bar4(ui, frac, if s.is_processing { ACCENT } else { BASALT_700 });
-                            ui.add_space(3.0);
-                        }
-                    }
-                });
-            });
-
-            ui.add_space(8.0);
-
-            // Active & Background Basalt Process Trees (attach/detach/kill stray background engines)
-            let instances = self.proc_mgr.detected_instances.lock().unwrap().clone();
-            let attached_pid = self.proc_mgr.attached_pid.load(Ordering::SeqCst);
-            let orphan_count = instances.iter().filter(|i| i.is_orphan()).count();
-            let mut pending_attach: Option<u32> = None;
-            let mut pending_detach = false;
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("BASALT PROCESS TREES ({})", instances.len()))
-                            .monospace()
-                            .size(11.5)
-                            .strong()
-                            .color(if orphan_count > 0 { WARN } else { FG_2 }),
-                    );
-                    if orphan_count > 0 {
-                        ui.label(
-                            RichText::new(format!("{orphan_count} unattached"))
-                                .monospace()
-                                .size(11.0)
-                                .color(WARN),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if accent_button(ui, "Kill All Unattached", ERR).clicked() {
-                                self.proc_mgr.kill_all_orphans();
-                            }
-                        });
-                    }
-                });
-                ui.add_space(4.0);
-                if instances.is_empty() {
-                    ui.label(RichText::new("No active basalt.exe or Basalt serve.server processes detected.").color(FG_3));
-                } else {
-                    for inst in &instances {
-                        let indent = match inst.tree_depth {
-                            0 => "".to_string(),
-                            d => format!("{}└─ ", "  ".repeat((d - 1) as usize)),
-                        };
-                        let kind = if inst.is_port_listener {
-                            "Server"
-                        } else if inst.tree_depth == 0 && inst.mem_kib < 128 * 1024 {
-                            "CLI"
-                        } else {
-                            "Engine"
-                        };
-                        let (role_lbl, role_col) = if inst.is_managed {
-                            (format!("Managed ({kind})"), OK)
-                        } else if inst.is_attached_tree {
-                            (format!("Attached ({kind})"), WARN)
-                        } else if inst.is_port_listener {
-                            ("Background Server".into(), ACCENT)
-                        } else {
-                            (format!("Unattached ({kind})"), ACCENT)
-                        };
-                        let ram_str = if inst.mem_kib >= 1024 * 1024 {
-                            format!("{:.2} GiB", inst.mem_kib as f64 / (1024.0 * 1024.0))
-                        } else if inst.mem_kib > 0 {
-                            format!("{:.0} MiB", inst.mem_kib as f64 / 1024.0)
-                        } else {
-                            "active".to_string()
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{indent}PID {:<6} {}", inst.pid, inst.name)).monospace().strong().color(FG));
-                            ui.label(RichText::new(&role_lbl).monospace().size(11.5).color(role_col));
-                            ui.label(RichText::new(format!("· {ram_str}")).monospace().size(11.5).color(FG_3));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button(RichText::new("Kill").color(ERR)).clicked() {
-                                    self.proc_mgr.kill_specific_pid(inst.pid);
-                                }
-                                if inst.is_orphan() {
-                                    if ui.small_button(RichText::new("Attach").color(OK)).clicked() {
-                                        pending_attach = Some(inst.pid);
-                                    }
-                                } else if inst.is_attached_tree && inst.tree_depth == 0 && attached_pid != 0 {
-                                    if ui.small_button("Detach").clicked() {
-                                        pending_detach = true;
-                                    }
-                                }
-                            });
-                        });
-                    }
-                }
-            });
-            if let Some(pid) = pending_attach {
-                let linked_port = self.proc_mgr.attach_to_pid(pid);
-                if let Some(p) = linked_port {
-                    let new_url = format!("http://127.0.0.1:{p}");
-                    self.prefs.server_url = new_url.clone();
-                    *self.base_url_shared.lock().unwrap() = new_url;
-                    *self.port_shared.lock().unwrap() = p;
-                    save_prefs(&self.prefs);
-                    self.notify(format!("Attached to Basalt tree (PID {pid}) on port {p}."), OK);
-                } else {
-                    self.notify(format!("Attached to Basalt process tree (PID {pid})."), OK);
-                }
-            } else if pending_detach {
-                self.proc_mgr.detach();
-                self.notify("Detached from background Basalt (process left running).", FG_2);
-            }
-
-            ui.add_space(8.0);
-
-            // Recent Requests table
-            ui.group(|ui| {
-                ui.label(RichText::new("RECENT REQUESTS").monospace().size(11.5).strong().color(FG_2));
-                ui.add_space(4.0);
-                let reqs = snap.metrics.as_ref().map(|m| m.requests.as_slice()).unwrap_or(&[]);
-                if reqs.is_empty() {
-                    ui.label(RichText::new("No completed requests yet.").color(FG_3));
-                } else {
-                    egui::Grid::new("recent_reqs_grid")
-                        .num_columns(7)
-                        .striped(true)
-                        .spacing([18.0, 4.0])
-                        .show(ui, |ui| {
-                            for h in ["ID", "Endpoint", "Prompt", "Cached", "Output", "Decode", "Hit %"] {
-                                ui.label(RichText::new(h).monospace().size(11.5).color(FG_3));
-                            }
-                            ui.end_row();
-                            for r in reqs.iter().take(12) {
-                                ui.label(RichText::new(&r.id).monospace().size(11.5).color(FG_2));
-                                ui.label(RichText::new(r.path.as_deref().unwrap_or("-")).monospace().size(11.5).color(FG_3));
-                                ui.label(RichText::new(format!("{}", r.prompt_tokens.unwrap_or(0))).monospace().size(11.5));
-                                ui.label(RichText::new(format!("{}", r.reused.unwrap_or(0))).monospace().size(11.5).color(FG_2));
-                                ui.label(RichText::new(format!("{}", r.output_tokens.unwrap_or(0))).monospace().size(11.5));
-                                ui.label(RichText::new(r.decode_tok_s.map(|v| format!("{v:.1} t/s")).unwrap_or_else(|| "-".into())).monospace().size(11.5).color(ACCENT));
-                                ui.label(RichText::new(r.hit_rate.map(|v| format!("{:.1}%", v * 100.0)).unwrap_or_else(|| "-".into())).monospace().size(11.5).color(OK));
-                                ui.end_row();
-                            }
-                        });
-                }
-            });
-        });
-    }
-
-    fn render_logs_tab(&mut self, ui: &mut egui::Ui, snap: &TelemetryState) {
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.log_warnings_only, "Warnings / Errors only");
-            ui.checkbox(&mut self.log_follow, "Auto-scroll");
-            ui.label(RichText::new("Filter:").color(FG_3));
-            ui.add(egui::TextEdit::singleline(&mut self.log_filter).desired_width(220.0));
-            if ui.button("Clear local logs").clicked() {
-                self.proc_mgr.local_logs.lock().unwrap().clear();
-            }
-        });
-        ui.add_space(4.0);
-
-        let local_lines: Vec<String> = self.proc_mgr.local_logs.lock().unwrap().iter().cloned().collect();
-        let needle = self.log_filter.to_ascii_lowercase();
-
-        egui::Frame::new()
-            .fill(Color32::from_rgb(0x0A, 0x0C, 0x0E))
-            .inner_margin(egui::Margin::same(10))
-            .corner_radius(CornerRadius::same(6))
-            .stroke(Stroke::new(1.0_f32, LINE_SOFT))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(self.log_follow)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for line in &local_lines {
-                            let is_warn = line.contains("WARN") || line.contains("warn") || line.contains("ERROR") || line.contains("error") || line.contains("[err]");
-                            if self.log_warnings_only && !is_warn {
-                                continue;
-                            }
-                            if !needle.is_empty() && !line.to_ascii_lowercase().contains(&needle) {
-                                continue;
-                            }
-                            let col = if line.contains("ERROR") || line.contains("error") { ERR } else if is_warn { WARN } else { FG_2 };
-                            ui.label(RichText::new(line).monospace().size(11.5).color(col));
-                        }
-                        for line in &snap.server_logs {
-                            let lvl = line.level.as_deref().unwrap_or("");
-                            let is_warn = lvl.eq_ignore_ascii_case("warn") || lvl.eq_ignore_ascii_case("error") || line.text.contains("warning:");
-                            if self.log_warnings_only && !is_warn {
-                                continue;
-                            }
-                            if !needle.is_empty() && !line.text.to_ascii_lowercase().contains(&needle) {
-                                continue;
-                            }
-                            let col = if lvl.eq_ignore_ascii_case("error") { ERR } else if is_warn { WARN } else { FG };
-                            ui.label(RichText::new(&line.text).monospace().size(11.5).color(col));
-                        }
-                    });
-            });
-    }
-
-    fn render_models_hf_tab(&mut self, ui: &mut egui::Ui) {
-        if self.last_local_scan.elapsed() > Duration::from_secs(5) {
-            self.refresh_local_files();
-        }
-
-        // Active download banner (if downloading or just finished)
-        let dl = self.hf.download.lock().unwrap().clone();
-        if dl.active || dl.finished_path.is_some() || dl.error.is_some() {
-            egui::Frame::new()
-                .fill(BASALT_900)
-                .inner_margin(egui::Margin::same(10))
-                .corner_radius(CornerRadius::same(6))
-                .stroke(Stroke::new(1.0_f32, if dl.error.is_some() { ERR } else if dl.active { ACCENT_LINE } else { OK }))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{}  ·  {}", dl.filename, dl.phase)).monospace().strong().color(FG));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if dl.active {
-                                if accent_button(ui, "Cancel Download", ERR).clicked() {
-                                    self.hf.cancel_active_download();
-                                }
-                            } else if let Some(path) = &dl.finished_path {
-                                let leaf = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                                if accent_button(ui, "Configure & Install into basalt_config.json", OK).clicked() {
-                                    self.prefill_install_form(&leaf, dl.total_bytes);
-                                    self.refresh_local_files();
-                                }
-                            }
-                        });
-                    });
-
-                    if dl.total_bytes > 0 {
-                        let frac = (dl.downloaded_bytes as f64 / dl.total_bytes as f64).clamp(0.0, 1.0) as f32;
-                        let done_g = dl.downloaded_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                        let tot_g = dl.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                        let eta = if dl.speed_mib_s > 0.1 && dl.downloaded_bytes < dl.total_bytes {
-                            let rem_mb = (dl.total_bytes - dl.downloaded_bytes) as f64 / (1024.0 * 1024.0);
-                            format!(" · ETA {:.1} min", rem_mb / dl.speed_mib_s / 60.0)
-                        } else {
-                            String::new()
-                        };
-                        ui.label(RichText::new(format!("{done_g:.2} / {tot_g:.2} GiB ({:.1}%) · {:.1} MiB/s{eta}", frac * 100.0, dl.speed_mib_s)).monospace().size(11.5).color(FG_2));
-                        draw_bar4(ui, frac, if dl.active { ACCENT } else { OK });
-                    }
-                    if let Some(err) = &dl.error {
-                        ui.label(RichText::new(err).monospace().size(11.5).color(ERR));
-                    }
-                });
-            ui.add_space(6.0);
-        }
-
-        // Top search bar
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Hugging Face Search:").strong().color(FG_2));
-            let resp = ui.add(egui::TextEdit::singleline(&mut self.hf_query).hint_text("e.g. Qwen4, Heretic, Flash-Next, Gemma...").desired_width(260.0));
-            ui.checkbox(&mut self.hf_basalt_only, "Basalt packs only");
-            egui::ComboBox::from_id_salt("hf_sort")
-                .selected_text(&self.hf_sort)
-                .width(110.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.hf_sort, "downloads".into(), "downloads");
-                    ui.selectable_value(&mut self.hf_sort, "lastModified".into(), "lastModified");
-                    ui.selectable_value(&mut self.hf_sort, "likes".into(), "likes");
-                });
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if accent_button(ui, "Search HF", ACCENT).clicked() || enter {
-                self.hf.search(self.hf_query.clone(), self.hf_basalt_only, &self.hf_sort);
-            }
-            if self.hf.searching.load(Ordering::SeqCst) {
-                ui.spinner();
-            }
-        });
-        if let Some(err) = self.hf.search_error.lock().unwrap().clone() {
-            ui.label(RichText::new(err).monospace().size(11.5).color(ERR));
-        }
-
-        ui.add_space(6.0);
-
-        ui.columns(2, |cols| {
-            // Left: HF Repos list
-            cols[0].group(|ui| {
-                ui.label(RichText::new("HUGGING FACE REPOSITORIES").monospace().size(11.5).strong().color(FG_2));
-                ui.add_space(4.0);
-                let repos = self.hf.repos.lock().unwrap().clone();
-                let selected = self.hf.selected_repo.lock().unwrap().clone();
-                egui::ScrollArea::vertical().id_salt("hf_repos_scroll").max_height(290.0).show(ui, |ui| {
-                    if repos.is_empty() {
-                        ui.label(RichText::new("Click 'Search HF' to browse .basalt model packs.").color(FG_3));
-                    }
-                    for r in &repos {
-                        let is_sel = selected.as_deref() == Some(r.id.as_str());
-                        let label = format!("{}   ↓{}  ♥{}", r.id, r.downloads, r.likes);
-                        if ui.selectable_label(is_sel, RichText::new(label).monospace().size(11.5).color(if is_sel { ACCENT } else { FG })).clicked() {
-                            self.hf.inspect_repo(r.id.clone());
-                        }
-                    }
-                });
-            });
-
-            // Right: Selected repo `.basalt` files + Download button
-            cols[1].group(|ui| {
-                let sel_name = self.hf.selected_repo.lock().unwrap().clone().unwrap_or_else(|| "Select a repository".into());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("PACK FILES · {sel_name}")).monospace().size(11.5).strong().color(FG_2));
-                    if self.hf.inspecting.load(Ordering::SeqCst) {
-                        ui.spinner();
-                    }
-                });
-                ui.add_space(4.0);
-                let files = self.hf.repo_files.lock().unwrap().clone();
-                let models_dir = self.root_path().join("models");
-                let token_opt = if self.prefs.hf_token.trim().is_empty() { None } else { Some(self.prefs.hf_token.clone()) };
-                let dl_busy = dl.active;
-
-                egui::ScrollArea::vertical().id_salt("hf_files_scroll").max_height(155.0).show(ui, |ui| {
-                    if files.is_empty() {
-                        ui.label(RichText::new("No .basalt files shown yet — select a repository on the left.").color(FG_3));
-                    }
-                    for f in &files {
-                        let gib = f.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                        let leaf = Path::new(&f.filename).file_name().unwrap_or_default().to_string_lossy().to_string();
-                        let already = models_dir.join(&leaf).exists();
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&leaf).monospace().size(11.5).color(if already { OK } else { FG }));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if already {
-                                    if ui.button("Install to Config").clicked() {
-                                        self.prefill_install_form(&leaf, f.size_bytes);
-                                    }
-                                } else {
-                                    ui.add_enabled_ui(!dl_busy, |ui| {
-                                        if accent_button(ui, "Download", ACCENT).clicked() {
-                                            self.hf.start_download(f.clone(), models_dir.clone(), token_opt.clone());
-                                        }
-                                    });
-                                }
-                                ui.label(RichText::new(format!("{gib:.2} GiB")).monospace().size(11.5).color(FG_3));
-                            });
-                        });
-                    }
-                });
-
-                ui.separator();
-                ui.label(RichText::new("LOCAL MODELS & QUICK INSTALL").monospace().size(11.5).strong().color(FG_2));
-                egui::ScrollArea::vertical().id_salt("local_models_scroll").max_height(70.0).show(ui, |ui| {
-                    let locals = self.local_models.clone();
-                    for (name, sz) in locals {
-                        let gib = sz as f64 / (1024.0 * 1024.0 * 1024.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&name).monospace().size(11.0).color(FG_2));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Configure").clicked() {
-                                    self.prefill_install_form(&name, sz);
-                                }
-                                ui.label(RichText::new(format!("{gib:.2} GiB")).monospace().size(11.0).color(FG_3));
-                            });
-                        });
-                    }
-                });
-
-                if !self.install_filename.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new(format!("Install: {}", self.install_filename)).monospace().size(11.5).color(ACCENT));
-                    ui.horizontal(|ui| {
-                        ui.label("Alias:");
-                        ui.add(egui::TextEdit::singleline(&mut self.install_alias).desired_width(170.0));
-                        ui.label("Ctx:");
-                        ui.add(egui::DragValue::new(&mut self.install_max_ctx).speed(8192).range(8192..=1_048_576));
-                        ui.label("Slots:");
-                        ui.add(egui::DragValue::new(&mut self.install_max_running).range(1..=64));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("KV:");
-                        egui::ComboBox::from_id_salt("inst_kv").selected_text(&self.install_kv).width(68.0).show_ui(ui, |ui| {
-                            for k in ["int8", "fp16", "k8v4", "nvfp4", "q4_0"] {
-                                ui.selectable_value(&mut self.install_kv, k.into(), k);
-                            }
-                        });
-                        ui.label("PLE:");
-                        egui::ComboBox::from_id_salt("inst_ple").selected_text(&self.install_ple_io).width(68.0).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.install_ple_io, "direct".into(), "direct");
-                            ui.selectable_value(&mut self.install_ple_io, "ram".into(), "ram");
-                        });
-                        ui.label("RAM GiB (0=auto):");
-                        ui.add(egui::DragValue::new(&mut self.install_ram_budget_gib).range(0..=128));
-                        if accent_button(ui, "Add to basalt_config.json", OK).clicked() {
-                            let budget = if self.install_ram_budget_gib > 0 { Some(self.install_ram_budget_gib) } else { None };
-                            match install_model_into_config(
-                                &self.root_path(),
-                                &self.install_filename,
-                                &self.install_alias,
-                                self.install_max_ctx,
-                                self.install_max_running,
-                                &self.install_kv,
-                                &self.install_ple_io,
-                                budget,
-                            ) {
-                                Ok(new_json) => {
-                                    self.config_editor = new_json;
-                                    self.config_dirty = false;
-                                    self.refresh_local_files();
-                                    self.notify(format!("Added '{}' to basalt_config.json (auto-backup created). Restart Basalt to load.", self.install_alias), OK);
-                                }
-                                Err(e) => self.notify(e, ERR),
-                            }
-                        }
-                    });
-                }
-            });
-        });
-    }
-
-    fn render_build_git_tab(&mut self, ui: &mut egui::Ui) {
-        let gi = self.proc_mgr.git_info.lock().unwrap().clone();
-        let busy = self.proc_mgr.build_running.load(Ordering::SeqCst);
-        let status_txt = self.proc_mgr.build_status.lock().unwrap().clone();
-
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("SOURCE REPOSITORY & TOOLCHAIN").monospace().size(11.5).strong().color(FG_2));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("Status: {status_txt}")).monospace().size(11.5).color(if busy { WARN } else { FG_2 }));
-                });
-            });
-            ui.add_space(4.0);
-
-            // Basalt install path (use existing setup OR pick a folder to clone into)
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Basalt Folder:").monospace().color(FG_2));
-                let root_edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.prefs.basalt_root)
-                        .hint_text(r"F:\Basalt")
-                        .desired_width(300.0),
-                );
-                if root_edit.lost_focus() {
-                    let p = self.root_path();
-                    self.apply_new_basalt_root(p);
-                }
-                if ui.button("Browse Existing...").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        self.apply_new_basalt_root(dir);
-                    }
-                }
-            });
-
-            // Git repository URL (official or any fork) + branch
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Git Repo URL: ").monospace().color(FG_2));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.prefs.git_repo_url)
-                            .hint_text(OFFICIAL_BASALT_REPO)
-                            .desired_width(340.0),
-                    )
-                    .changed()
-                {
-                    save_prefs(&self.prefs);
-                }
-                ui.label(RichText::new("Branch:").monospace().color(FG_2));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.prefs.git_branch)
-                            .hint_text("main")
-                            .desired_width(90.0),
-                    )
-                    .changed()
-                {
-                    save_prefs(&self.prefs);
-                }
-                if ui
-                    .small_button("Official")
-                    .on_hover_text(OFFICIAL_BASALT_REPO)
-                    .clicked()
-                {
-                    self.prefs.git_repo_url = OFFICIAL_BASALT_REPO.to_string();
-                    self.prefs.git_branch = "main".to_string();
-                    save_prefs(&self.prefs);
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if gi.is_repo {
-                    let behind = gi.behind.map(|n| if n == 0 { "up to date".into() } else { format!("{n} commit(s) behind origin") }).unwrap_or_else(|| "fetch to check".into());
-                    ui.label(RichText::new(format!("Branch: {} @ {} ({behind})", gi.branch, gi.commit)).monospace().color(FG));
-                    if !gi.binary_version.is_empty() {
-                        ui.label(RichText::new(format!("· Binary: {}", gi.binary_version)).monospace().color(OK));
-                    }
-                    if !gi.remote_url.is_empty() {
-                        ui.label(RichText::new(format!("· Origin: {}", gi.remote_url)).monospace().size(11.0).color(FG_3));
-                    }
-                } else {
-                    ui.label(RichText::new("Folder is not a git repo — pick an existing Basalt repo above or click 'Clone Repo' to download from official/fork.").color(WARN));
-                }
-            });
-            if !gi.subject.is_empty() {
-                ui.label(RichText::new(format!("HEAD: {}", gi.subject)).monospace().size(11.0).color(FG_3));
-            }
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let badge = |ui: &mut egui::Ui, name: &str, ok: bool, detail: &Option<String>| {
-                    let col = if ok { OK } else { ERR };
-                    let icon = if ok { "OK" } else { "MISSING" };
-                    let resp = ui.label(RichText::new(format!("[{icon}] {name}")).monospace().size(11.5).color(col));
-                    if let Some(d) = detail {
-                        resp.on_hover_text(d);
-                    }
-                };
-                badge(ui, "CUDA 13.x nvcc", gi.cuda13_path.is_some(), &gi.cuda13_path);
-                ui.add_space(10.0);
-                badge(ui, "VS 2022 Build Tools", gi.vs2022_vcvars.is_some(), &gi.vs2022_vcvars);
-                ui.add_space(10.0);
-                badge(ui, "Ninja", gi.ninja_path.is_some(), &gi.ninja_path);
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("-DBASALT_MODELS:").monospace().color(FG_2));
-                if ui.add(egui::TextEdit::singleline(&mut self.prefs.build_models).desired_width(180.0)).changed() {
-                    save_prefs(&self.prefs);
-                }
-                if ui.small_button("Qwen4 + Flash-Next").clicked() {
-                    self.prefs.build_models = "qwen4exp;qwen35moe".into();
-                    save_prefs(&self.prefs);
-                }
-                if ui.small_button("all").clicked() {
-                    self.prefs.build_models = "all".into();
-                    save_prefs(&self.prefs);
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    if !gi.is_repo {
-                        if accent_button(ui, "Clone Repo", OK).clicked() {
-                            self.proc_mgr.clone_only(
-                                self.root_path(),
-                                self.prefs.git_repo_url.clone(),
-                                self.prefs.git_branch.clone(),
-                            );
-                        }
-                    } else {
-                        if ui.button("Check Updates (git fetch)").clicked() {
-                            self.proc_mgr.refresh_git_and_toolchain(self.root_path(), true);
-                        }
-                        if ui.button("Git Pull").clicked() {
-                            self.proc_mgr.git_pull(self.root_path());
-                        }
-                        let url_trimmed = self.prefs.git_repo_url.trim();
-                        if !url_trimmed.is_empty() && !gi.remote_url.eq_ignore_ascii_case(url_trimmed) {
-                            if accent_button(ui, "Switch Origin URL", WARN).clicked() {
-                                self.proc_mgr.set_remote_url(self.root_path(), self.prefs.git_repo_url.clone());
-                            }
-                        }
-                    }
-                    let build_label = if gi.is_repo { "Pull & Build from Source" } else { "Clone & Build from Source" };
-                    if accent_button(ui, build_label, ACCENT).clicked() {
-                        self.proc_mgr.clone_or_build(
-                            self.root_path(),
-                            self.prefs.git_repo_url.clone(),
-                            self.prefs.git_branch.clone(),
-                            self.prefs.build_models.clone(),
-                            true,
-                        );
-                    }
-                    if gi.is_repo && ui.button("Build (No Pull)").clicked() {
-                        self.proc_mgr.clone_or_build(
-                            self.root_path(),
-                            self.prefs.git_repo_url.clone(),
-                            self.prefs.git_branch.clone(),
-                            self.prefs.build_models.clone(),
-                            false,
-                        );
-                    }
-                });
-                if busy && accent_button(ui, "Cancel", ERR).clicked() {
-                    self.proc_mgr.cancel_build();
-                }
-                if ui.button("Clear Output").clicked() {
-                    self.proc_mgr.build_logs.lock().unwrap().clear();
-                }
-            });
-        });
-
-        ui.add_space(6.0);
-
-        let lines: Vec<String> = self.proc_mgr.build_logs.lock().unwrap().iter().cloned().collect();
-        egui::Frame::new()
-            .fill(Color32::from_rgb(0x0A, 0x0C, 0x0E))
-            .inner_margin(egui::Margin::same(10))
-            .corner_radius(CornerRadius::same(6))
-            .stroke(Stroke::new(1.0_f32, LINE_SOFT))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if lines.is_empty() {
-                            ui.label(RichText::new("Build & git output will stream here.").monospace().size(11.5).color(FG_3));
-                        }
-                        for l in &lines {
-                            let col = if l.contains("ERROR") || l.contains("FAILED") || l.contains("error:") {
-                                ERR
-                            } else if l.contains("===") || l.contains("succeeded") {
-                                ACCENT
-                            } else {
-                                FG_2
-                            };
-                            ui.label(RichText::new(l).monospace().size(11.5).color(col));
-                        }
-                    });
-            });
-    }
-
-    fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
-        ui.columns(2, |cols| {
-            // Left: App Preferences & Backup / Restore
-            cols[0].vertical(|ui| {
-                ui.group(|ui| {
-                    ui.label(RichText::new("LAUNCHER PREFERENCES").monospace().size(11.5).strong().color(FG_2));
-                    ui.add_space(4.0);
-                    let mut changed = false;
-                    ui.horizontal(|ui| {
-                        ui.label("Basalt folder:");
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.prefs.basalt_root).desired_width(210.0));
-                        if r.lost_focus() {
-                            let p = self.root_path();
-                            self.apply_new_basalt_root(p);
-                        }
-                        if ui.button("Browse...").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                self.apply_new_basalt_root(dir);
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Server URL:  ");
-                        if ui.add(egui::TextEdit::singleline(&mut self.prefs.server_url).desired_width(240.0)).changed() {
-                            *self.base_url_shared.lock().unwrap() = self.prefs.server_url.clone();
-                            *self.port_shared.lock().unwrap() = parse_port(&self.prefs.server_url);
-                            changed = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("HF Token:    ");
-                        if ui.add(egui::TextEdit::singleline(&mut self.prefs.hf_token).password(true).hint_text("optional (gated repos)").desired_width(240.0)).changed() {
-                            changed = true;
-                        }
-                    });
-                    if ui.checkbox(&mut self.prefs.stop_on_exit, "Stop managed Basalt when closing this window").changed() {
-                        changed = true;
-                    }
-                    if changed {
-                        save_prefs(&self.prefs);
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                ui.group(|ui| {
-                    ui.label(RichText::new("BACKUP & RESTORE SETTINGS").monospace().size(11.5).strong().color(FG_2));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Label:");
-                        ui.add(egui::TextEdit::singleline(&mut self.backup_label).hint_text("e.g. 1m-ctx-tuned").desired_width(180.0));
-                        if accent_button(ui, "Save Backup", ACCENT).clicked() {
-                            match create_backup(&self.root_path(), &self.backup_label, self.backup_include_companions) {
-                                Ok(p) => {
-                                    self.backup_label.clear();
-                                    self.refresh_local_files();
-                                    self.notify(format!("Saved backup: {}", p.file_name().unwrap_or_default().to_string_lossy()), OK);
-                                }
-                                Err(e) => self.notify(e, ERR),
-                            }
-                        }
-                    });
-                    ui.checkbox(&mut self.backup_include_companions, "Include Hermes + Zed + OpenCode configs in backup bundle");
-                    ui.checkbox(&mut self.restore_companions, "Also restore companion configs when loading a bundle");
-
-                    ui.horizontal(|ui| {
-                        if ui.button("Export Config to File...").clicked() {
-                            if let Some(dest) = rfd::FileDialog::new()
-                                .set_file_name("basalt-settings-backup.json")
-                                .add_filter("JSON", &["json"])
-                                .save_file()
-                            {
-                                match create_backup(&self.root_path(), "export-tmp", self.backup_include_companions)
-                                    .and_then(|tmp| {
-                                        let r = std::fs::copy(&tmp, &dest).map_err(|e| e.to_string());
-                                        let _ = std::fs::remove_file(&tmp);
-                                        r
-                                    }) {
-                                    Ok(_) => self.notify(format!("Exported to {}", dest.display()), OK),
-                                    Err(e) => self.notify(e, ERR),
-                                }
-                            }
-                        }
-                        if ui.button("Load Custom Config File...").clicked() {
-                            if let Some(src) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
-                                match restore_backup(&self.root_path(), &src, self.restore_companions) {
-                                    Ok(msg) => {
-                                        if let Ok(raw) = load_basalt_config_raw(&self.root_path()) {
-                                            self.config_editor = raw;
-                                            self.config_dirty = false;
-                                        }
-                                        self.refresh_local_files();
-                                        self.notify(msg, OK);
-                                    }
-                                    Err(e) => self.notify(e, ERR),
-                                }
-                            }
-                        }
-                    });
-
-                    ui.separator();
-                    ui.label(RichText::new(format!("Saved Snapshots ({})", self.backups.len())).monospace().size(11.0).color(FG_3));
-                    let snaps = self.backups.clone();
-                    egui::ScrollArea::vertical().id_salt("backups_scroll").max_height(145.0).show(ui, |ui| {
-                        if snaps.is_empty() {
-                            ui.label(RichText::new("No backups yet.").color(FG_3));
-                        }
-                        for b in snaps {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&b.name).monospace().size(11.0).color(FG_2));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("Restore").clicked() {
-                                        match restore_backup(&self.root_path(), &b.path, self.restore_companions) {
-                                            Ok(msg) => {
-                                                if let Ok(raw) = load_basalt_config_raw(&self.root_path()) {
-                                                    self.config_editor = raw;
-                                                    self.config_dirty = false;
-                                                }
-                                                self.refresh_local_files();
-                                                self.notify(msg, OK);
-                                            }
-                                            Err(e) => self.notify(e, ERR),
-                                        }
-                                    }
-                                    ui.label(RichText::new(format!("{} KB", (b.size_bytes + 1023) / 1024)).monospace().size(10.5).color(FG_3));
-                                });
-                            });
-                        }
-                    });
-                });
-            });
-
-            // Right: Live basalt_config.json editor
-            cols[1].group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("basalt_config.json").monospace().size(11.5).strong().color(FG_2));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if accent_button(ui, "Save & Restart", ACCENT).clicked() {
-                            match save_basalt_config_raw(&self.root_path(), &self.config_editor) {
-                                Ok(parsed) => {
-                                    self.config_editor = serde_json::to_string_pretty(&parsed).unwrap_or_default() + "\n";
-                                    self.config_dirty = false;
-                                    self.proc_mgr.stop_basalt(self.server_port());
-                                    let root = self.root_path();
-                                    let cfg = root.join("basalt_config.json");
-                                    std::thread::sleep(Duration::from_millis(600));
-                                    match self.proc_mgr.start_basalt(&root, &cfg, self.prefs.open_visible_console) {
-                                        Ok(()) => self.notify("Saved config & restarted Basalt.", OK),
-                                        Err(e) => self.notify(format!("Saved config, start error: {e}"), ERR),
-                                    }
-                                }
-                                Err(e) => self.notify(e, ERR),
-                            }
-                        }
-                        if ui.button("Save").clicked() {
-                            match save_basalt_config_raw(&self.root_path(), &self.config_editor) {
-                                Ok(parsed) => {
-                                    self.config_editor = serde_json::to_string_pretty(&parsed).unwrap_or_default() + "\n";
-                                    self.config_dirty = false;
-                                    self.notify("Saved basalt_config.json.", OK);
-                                }
-                                Err(e) => self.notify(e, ERR),
-                            }
-                        }
-                        if ui.button("Reload").clicked() {
-                            match load_basalt_config_raw(&self.root_path()) {
-                                Ok(raw) => {
-                                    self.config_editor = raw;
-                                    self.config_dirty = false;
-                                    self.notify("Reloaded from disk.", FG_2);
-                                }
-                                Err(e) => self.notify(e, ERR),
-                            }
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical().id_salt("cfg_editor_scroll").show(ui, |ui| {
-                    let edit = egui::TextEdit::multiline(&mut self.config_editor)
-                        .font(FontId::monospace(11.5))
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(22);
-                    if ui.add(edit).changed() {
-                        self.config_dirty = true;
-                    }
-                });
-            });
-        });
     }
 
     fn render_footer(&mut self, ui: &mut egui::Ui, snap: &TelemetryState) {
@@ -1476,6 +809,13 @@ impl BasaltUiApp {
 impl eframe::App for BasaltUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(500));
+        // Auto-refresh discovered Basalt config schema whenever a Git Pull / Build completes
+        let now_building = self.proc_mgr.build_running.load(Ordering::SeqCst);
+        if self.prev_build_running && !now_building {
+            self.schema_mgr.refresh(self.root_path());
+        }
+        self.prev_build_running = now_building;
+
         // Keep UI server_url synced if the background auto-attacher linked to a running Basalt port
         let shared_url = self.base_url_shared.lock().unwrap().clone();
         if shared_url != self.prefs.server_url {
@@ -1496,6 +836,7 @@ impl eframe::App for BasaltUiApp {
             .show(ctx, |ui| {
                 self.render_hero(ui, &snap);
                 self.render_tabs_bar(ui, &snap);
+                self.render_prereq_startup_banner(ui);
                 egui::Frame::new()
                     .fill(BASALT_950)
                     .inner_margin(egui::Margin::symmetric(18, 10))
@@ -1503,6 +844,8 @@ impl eframe::App for BasaltUiApp {
                         Tab::Monitor => self.render_monitor_tab(ui, &snap),
                         Tab::Logs => self.render_logs_tab(ui, &snap),
                         Tab::ModelsHf => self.render_models_hf_tab(ui),
+                        Tab::Convert => self.render_convert_tab(ui),
+                        Tab::Editors => self.render_editors_tab(ui, &snap),
                         Tab::BuildGit => self.render_build_git_tab(ui),
                         Tab::Settings => self.render_settings_tab(ui),
                     });
@@ -1517,7 +860,7 @@ impl eframe::App for BasaltUiApp {
     }
 }
 
-fn parse_port(url: &str) -> u16 {
+pub(crate) fn parse_port(url: &str) -> u16 {
     url.rsplit(':')
         .next()
         .and_then(|s| s.split('/').next())
@@ -1525,7 +868,7 @@ fn parse_port(url: &str) -> u16 {
         .unwrap_or(8080)
 }
 
-fn glass_or_cpu() -> Color32 {
+pub(crate) fn glass_or_cpu() -> Color32 {
     T_PEER
 }
 
@@ -1584,11 +927,11 @@ fn pad_tail(raw: &[Option<f32>], len: usize) -> Vec<Option<f32>> {
     out
 }
 
-fn fmt_pct(v: Option<f32>) -> String {
+pub(crate) fn fmt_pct(v: Option<f32>) -> String {
     v.map(|x| format!("{:.1}%", x * 100.0)).unwrap_or_else(|| "-".into())
 }
 
-fn fmt_tokens(n: u64) -> String {
+pub(crate) fn fmt_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
@@ -1681,7 +1024,7 @@ fn main() -> eframe::Result<()> {
             .with_title(concat!("Basalt Control v", env!("CARGO_PKG_VERSION")))
             .with_icon(Arc::new(icon))
             .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([920.0, 600.0]),
+            .with_min_inner_size([680.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(

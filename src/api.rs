@@ -520,16 +520,16 @@ mod tests {
     fn v1_status_handles_null_numeric_fields() {
         let payload = r#"{
             "service": "basalt",
-            "model": "Qwen4-35B-A3B-Heretic",
+            "model": "Qwen4-35B-A3B",
             "loaded": true,
             "loading": false,
             "context": { "native": null, "max_positions": 1048576, "elastic_kv_ceiling": null },
             "machine": {
-                "gpu": { "name": "RTX 5060 Ti", "used_mib": 12000, "total_mib": 16303, "util_pct": null, "temp_c": null, "power_w": null },
+                "gpu": { "name": "Test GPU", "used_mib": 12000, "total_mib": 16303, "util_pct": null, "temp_c": null, "power_w": null },
                 "ram": { "used_gib": 14.2, "total_gib": null }
             },
             "models": [
-                { "id": "Qwen4-35B-A3B-Heretic", "status": { "value": "loaded" }, "asleep": null, "meta": { "n_ctx": null } }
+                { "id": "Qwen4-35B-A3B", "status": { "value": "loaded" }, "asleep": null, "meta": { "n_ctx": null } }
             ]
         }"#;
         let parsed: V1Status = serde_json::from_str(payload).expect("must parse null fields");
