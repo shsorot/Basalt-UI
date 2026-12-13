@@ -76,6 +76,7 @@ pub(crate) struct BasaltUiApp {
 
     pub(crate) active_tab: Tab,
     pub(crate) toast: Option<(String, Color32, Instant)>,
+    pub(crate) status_copied_at: Option<Instant>,
 
     // Logs tab
     pub(crate) log_warnings_only: bool,
@@ -175,6 +176,7 @@ impl BasaltUiApp {
             schema_mgr,
             active_tab: Tab::Monitor,
             toast: None,
+            status_copied_at: None,
             log_warnings_only: false,
             log_filter: String::new(),
             log_follow: true,
@@ -748,41 +750,95 @@ impl BasaltUiApp {
                             }
                         }
                     }
-
-                    // Action / toast message on right side of tab bar
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(msg) = &snap.action_message {
-                            ui.label(RichText::new(msg).monospace().size(11.5).color(if snap.action_busy { WARN } else { FG_2 }));
-                        }
-                        if let Some((msg, col, at)) = &self.toast {
-                            if at.elapsed() < Duration::from_secs(8) {
-                                ui.label(RichText::new(msg).monospace().size(11.5).color(*col));
-                            }
-                        }
-                    });
                 });
             });
     }
 
     fn render_footer(&mut self, ui: &mut egui::Ui, snap: &TelemetryState) {
+        enum FooterBanner {
+            Action { text: String, color: Color32, is_error: bool, busy: bool },
+            Toast { text: String, color: Color32, is_error: bool },
+            Log { text: String },
+        }
+
+        let active_toast = self.toast.as_ref().and_then(|(msg, col, at)| {
+            let is_err = *col == ERR;
+            if is_err || at.elapsed() < Duration::from_secs(8) {
+                Some((msg.clone(), *col, is_err, *at))
+            } else {
+                None
+            }
+        });
+        let active_action = snap.action_message.as_ref().and_then(|msg| {
+            let keep = snap.action_busy
+                || snap.action_is_error
+                || snap
+                    .action_updated_at
+                    .map(|at| at.elapsed() < Duration::from_secs(10))
+                    .unwrap_or(true);
+            if keep {
+                let col = if snap.action_busy {
+                    WARN
+                } else if snap.action_is_error {
+                    ERR
+                } else {
+                    OK
+                };
+                Some((msg.clone(), col, snap.action_is_error, snap.action_busy, snap.action_updated_at))
+            } else {
+                None
+            }
+        });
+
+        let banner = match (active_toast, active_action) {
+            (_, Some((text, color, is_error, true, _))) => {
+                FooterBanner::Action { text, color, is_error, busy: true }
+            }
+            (Some((t_msg, t_col, t_err, t_at)), Some((a_msg, a_col, a_err, false, a_at))) => {
+                if a_at.map(|at| at >= t_at).unwrap_or(false) {
+                    FooterBanner::Action { text: a_msg, color: a_col, is_error: a_err, busy: false }
+                } else {
+                    FooterBanner::Toast { text: t_msg, color: t_col, is_error: t_err }
+                }
+            }
+            (Some((t_msg, t_col, t_err, _)), None) => {
+                FooterBanner::Toast { text: t_msg, color: t_col, is_error: t_err }
+            }
+            (None, Some((a_msg, a_col, a_err, busy, _))) => {
+                FooterBanner::Action { text: a_msg, color: a_col, is_error: a_err, busy }
+            }
+            (None, None) => {
+                let latest = snap
+                    .server_logs
+                    .back()
+                    .map(|l| l.text.clone())
+                    .or_else(|| self.proc_mgr.local_logs.lock().unwrap().back().cloned())
+                    .unwrap_or_else(|| "Ready — start Basalt to monitor live inference.".into());
+                FooterBanner::Log { text: latest }
+            }
+        };
+
+        let is_error_banner = matches!(
+            &banner,
+            FooterBanner::Action { is_error: true, .. } | FooterBanner::Toast { is_error: true, .. }
+        );
+        let dismissible = matches!(
+            &banner,
+            FooterBanner::Action { busy: false, .. } | FooterBanner::Toast { .. }
+        );
+
         egui::Frame::new()
             .fill(BASALT_950)
             .inner_margin(egui::Margin::symmetric(18, 6))
-            .stroke(Stroke::new(1.0_f32, LINE_SOFT))
+            .stroke(Stroke::new(1.0_f32, if is_error_banner { ERR } else { LINE_SOFT }))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let latest = snap
-                        .server_logs
-                        .back()
-                        .map(|l| l.text.clone())
-                        .or_else(|| self.proc_mgr.local_logs.lock().unwrap().back().cloned())
-                        .unwrap_or_else(|| "Ready — start Basalt to monitor live inference.".into());
-                    let short = if latest.len() > 95 { format!("{}…", &latest[..95]) } else { latest };
-                    if ui.add(egui::Label::new(RichText::new(short).monospace().size(11.0).color(FG_3)).sense(egui::Sense::click())).clicked() {
-                        self.active_tab = Tab::Logs;
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let row_h = ui.spacing().interact_size.y.max(20.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), row_h),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        // Right-pinned controls laid out first so the left status message
+                        // truncates cleanly into the exact remaining width without overlapping.
                         if ui.link(RichText::new("Web UI").monospace().size(11.5).color(ACCENT)).clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(self.prefs.server_url.clone()));
                         }
@@ -800,8 +856,96 @@ impl BasaltUiApp {
                                 .color(FG_2),
                             );
                         }
-                    });
-                });
+
+                        if dismissible {
+                            ui.add_space(10.0);
+                            if ui
+                                .small_button(RichText::new("×").monospace().color(FG_2))
+                                .on_hover_text("Dismiss message")
+                                .clicked()
+                            {
+                                match &banner {
+                                    FooterBanner::Action { .. } => {
+                                        if let Ok(mut st) = self.telemetry.lock() {
+                                            st.action_message = None;
+                                            st.action_is_error = false;
+                                            st.action_updated_at = None;
+                                        }
+                                    }
+                                    FooterBanner::Toast { .. } => {
+                                        self.toast = None;
+                                    }
+                                    FooterBanner::Log { .. } => {}
+                                }
+                            }
+                            let copied_recent = self
+                                .status_copied_at
+                                .map(|at| at.elapsed() < Duration::from_secs(2))
+                                .unwrap_or(false);
+                            let copy_label = if copied_recent { "Copied" } else { "Copy" };
+                            if ui
+                                .small_button(
+                                    RichText::new(copy_label)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(if copied_recent { OK } else { FG_2 }),
+                                )
+                                .on_hover_text("Copy full status message to clipboard")
+                                .clicked()
+                            {
+                                let full_text = match &banner {
+                                    FooterBanner::Action { text, .. }
+                                    | FooterBanner::Toast { text, .. }
+                                    | FooterBanner::Log { text } => text.clone(),
+                                };
+                                ui.ctx().copy_text(full_text);
+                                self.status_copied_at = Some(Instant::now());
+                            }
+                        }
+
+                        ui.add_space(10.0);
+
+                        // Left-aligned truncated status / error / log message constrained to remaining width
+                        let rem_w = ui.available_width().max(0.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(rem_w, row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let (text, color, is_log, is_err) = match &banner {
+                                    FooterBanner::Action { text, color, is_error, .. } => {
+                                        (text.as_str(), *color, false, *is_error)
+                                    }
+                                    FooterBanner::Toast { text, color, is_error } => {
+                                        (text.as_str(), *color, false, *is_error)
+                                    }
+                                    FooterBanner::Log { text } => (text.as_str(), FG_3, true, false),
+                                };
+                                if is_err {
+                                    ui.label(RichText::new("ERROR").monospace().size(10.5).strong().color(ERR));
+                                    ui.add_space(6.0);
+                                }
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(text)
+                                            .monospace()
+                                            .size(if is_log { 11.0 } else { 11.5 })
+                                            .color(color),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                );
+                                let hover = if is_log {
+                                    format!("{text}\n\nClick to open Logs")
+                                } else {
+                                    format!("{text}\n\nClick to open Logs · Use Copy or × on the right")
+                                };
+                                if resp.on_hover_text(hover).clicked() {
+                                    self.active_tab = Tab::Logs;
+                                }
+                            },
+                        );
+                    },
+                );
             });
     }
 }

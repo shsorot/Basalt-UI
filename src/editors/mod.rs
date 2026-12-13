@@ -240,6 +240,7 @@ pub enum EditorKind {
     OpenCode,
     Zed,
     VsCode,
+    VsCodium,
     VsCodeInsiders,
     HermesAgent,
     ContinueExt,
@@ -254,6 +255,7 @@ impl EditorKind {
         EditorKind::OpenCode,
         EditorKind::Zed,
         EditorKind::VsCode,
+        EditorKind::VsCodium,
         EditorKind::HermesAgent,
         EditorKind::ContinueExt,
         EditorKind::ClaudeCode,
@@ -268,6 +270,7 @@ impl EditorKind {
             EditorKind::OpenCode => "OpenCode",
             EditorKind::Zed => "Zed",
             EditorKind::VsCode => "VS Code (Copilot Chat)",
+            EditorKind::VsCodium => "VSCodium",
             EditorKind::VsCodeInsiders => "VS Code Insiders",
             EditorKind::HermesAgent => "Hermes Agent",
             EditorKind::ContinueExt => "Continue Extension",
@@ -281,7 +284,12 @@ impl EditorKind {
     pub fn category(&self) -> &'static str {
         match self {
             EditorKind::OpenCode | EditorKind::HermesAgent => "Coding Agent",
-            EditorKind::Zed | EditorKind::VsCode | EditorKind::VsCodeInsiders | EditorKind::Cursor | EditorKind::Windsurf => "IDE / Editor",
+            EditorKind::Zed
+            | EditorKind::VsCode
+            | EditorKind::VsCodium
+            | EditorKind::VsCodeInsiders
+            | EditorKind::Cursor
+            | EditorKind::Windsurf => "IDE / Editor",
             EditorKind::ContinueExt => "IDE Extension",
             EditorKind::ClaudeCode | EditorKind::CodexCli => "CLI Agent",
         }
@@ -292,6 +300,7 @@ impl EditorKind {
             EditorKind::OpenCode => "opencode",
             EditorKind::Zed => "zed",
             EditorKind::VsCode => "vscode",
+            EditorKind::VsCodium => "vscodium",
             EditorKind::VsCodeInsiders => "vscode-insiders",
             EditorKind::HermesAgent => "hermes",
             EditorKind::ContinueExt => "continue",
@@ -306,7 +315,11 @@ impl EditorKind {
         match self {
             EditorKind::OpenCode | EditorKind::HermesAgent | EditorKind::ContinueExt => "OpenAI /v1",
             EditorKind::Zed => "llama.cpp native",
-            EditorKind::VsCode | EditorKind::VsCodeInsiders | EditorKind::Cursor | EditorKind::Windsurf => "Basalt Provider Ext",
+            EditorKind::VsCode
+            | EditorKind::VsCodium
+            | EditorKind::VsCodeInsiders
+            | EditorKind::Cursor
+            | EditorKind::Windsurf => "Basalt Provider Ext",
             EditorKind::ClaudeCode => "Anthropic /v1/messages",
             EditorKind::CodexCli => "OpenAI Responses /v1",
         }

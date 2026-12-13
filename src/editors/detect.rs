@@ -126,6 +126,46 @@ pub fn detect_editors(
                 models,
                 vsix.as_ref(),
             ),
+            EditorKind::VsCodium => {
+                let codium_cfg = if cfg!(target_os = "macos") {
+                    home.join("Library")
+                        .join("Application Support")
+                        .join("VSCodium")
+                        .join("User")
+                        .join("settings.json")
+                } else if cfg!(windows) {
+                    roaming.join("VSCodium").join("User").join("settings.json")
+                } else {
+                    home.join(".config")
+                        .join("VSCodium")
+                        .join("User")
+                        .join("settings.json")
+                };
+                let codium_clis: Vec<PathBuf> = if cfg!(windows) {
+                    vec![
+                        PathBuf::from(r"C:\Program Files\VSCodium\bin\codium.cmd"),
+                        local.join("Programs").join("VSCodium").join("bin").join("codium.cmd"),
+                    ]
+                } else if cfg!(target_os = "macos") {
+                    vec![PathBuf::from("/Applications/VSCodium.app/Contents/Resources/app/bin/codium")]
+                } else {
+                    vec![
+                        PathBuf::from("/usr/bin/codium"),
+                        PathBuf::from("/usr/share/codium/bin/codium"),
+                        PathBuf::from("/snap/bin/codium"),
+                    ]
+                };
+                detect_vscode_family(
+                    EditorKind::VsCodium,
+                    codium_cfg,
+                    home.join(".vscode-oss").join("extensions"),
+                    &codium_clis,
+                    &["codium.cmd", "codium.exe", "codium"],
+                    &norm_base,
+                    models,
+                    vsix.as_ref(),
+                )
+            }
             EditorKind::VsCodeInsiders => detect_vscode_family(
                 EditorKind::VsCodeInsiders,
                 roaming.join("Code - Insiders").join("User").join("settings.json"),
@@ -384,7 +424,8 @@ fn detect_vscode_family(
         .cloned()
         .or_else(|| find_in_path(path_names));
     let ext_installed = find_basalt_vscode_ext(&ext_root);
-    let detected = config_exists || cli_path.is_some() || ext_installed.is_some();
+    let user_dir_exists = config_path.parent().map(|p| p.is_dir()).unwrap_or(false);
+    let detected = config_exists || cli_path.is_some() || ext_installed.is_some() || user_dir_exists;
 
     let mut details = Vec::new();
     if cli_path.is_some() {
@@ -392,6 +433,8 @@ fn detect_vscode_family(
     }
     if config_exists {
         details.push("settings.json");
+    } else if user_dir_exists {
+        details.push("User profile");
     }
     if let Some(ref ext) = ext_installed {
         details.push(ext.as_str());
@@ -435,12 +478,12 @@ fn detect_vscode_family(
 
     let note = if let Some(ref ext) = ext_installed {
         Some(format!(
-            "Extension {ext} auto-discovers all Basalt models dynamically from /v1/models into Copilot Chat."
+            "Extension {ext} auto-discovers all Basalt models dynamically from /v1/models into Chat."
         ))
     } else if vsix.is_some() {
-        Some("Basalt Copilot Provider .vsix found in Basalt folder — click Install Extension or Configure to wire Copilot Chat.".into())
+        Some("Basalt Provider .vsix found in Basalt folder — click Install .vsix or Configure Basalt to wire Chat.".into())
     } else {
-        Some("Install local.basalt-copilot-provider extension (or Continue) to expose Basalt models inside this editor.".into())
+        Some("Install local.basalt-copilot-provider extension (or Continue / OpenCode Chat) to expose Basalt models inside this editor.".into())
     };
 
     DetectedEditor {

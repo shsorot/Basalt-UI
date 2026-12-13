@@ -220,7 +220,11 @@ pub fn configure_editor(
             ))
         }
 
-        EditorKind::VsCode | EditorKind::VsCodeInsiders | EditorKind::Cursor | EditorKind::Windsurf => {
+        EditorKind::VsCode
+        | EditorKind::VsCodium
+        | EditorKind::VsCodeInsiders
+        | EditorKind::Cursor
+        | EditorKind::Windsurf => {
             let max_out = opts.models.iter().map(|m| m.max_output).max().unwrap_or(32_768);
             let mut updated = jsonc_upsert_path(&existing, &["basalt-copilot.serverUrl"], &json!(norm_base))?;
             updated = jsonc_upsert_path(&updated, &["basalt-copilot.maxOutputTokens"], &json!(max_out))?;
@@ -361,7 +365,11 @@ pub fn remove_basalt_from_editor(
                 Ok("Zed had no llama.cpp provider entry.".into())
             }
         }
-        EditorKind::VsCode | EditorKind::VsCodeInsiders | EditorKind::Cursor | EditorKind::Windsurf => {
+        EditorKind::VsCode
+        | EditorKind::VsCodium
+        | EditorKind::VsCodeInsiders
+        | EditorKind::Cursor
+        | EditorKind::Windsurf => {
             let mut updated = existing;
             let mut count = 0;
             for key in [
@@ -746,11 +754,28 @@ mod tests {
         assert!(ci.has_basalt_provider);
         assert_eq!(ci.model_provider.as_deref(), Some("basalt"));
 
+        // 7. VSCodium (comment-preserving settings.json configure & remove)
+        let codium_path = root.join("vscodium_settings.json");
+        fs::write(&codium_path, "{\n  // keep VSCodium comment\n  \"editor.fontSize\": 14\n}\n").unwrap();
+        let mut codium_ed = oc_ed.clone();
+        codium_ed.kind = EditorKind::VsCodium;
+        codium_ed.config_path = codium_path.clone();
+        configure_editor(&root, &codium_ed, &opts).expect("configure vscodium");
+        let codium_txt = fs::read_to_string(&codium_path).unwrap();
+        assert!(codium_txt.contains("// keep VSCodium comment"));
+        let codium_val = parse_jsonc(&codium_txt).unwrap();
+        assert_eq!(codium_val["basalt-copilot.serverUrl"], "http://127.0.0.1:8080");
+        assert_eq!(codium_val["editor.fontSize"], 14);
+        remove_basalt_from_editor(&root, &codium_ed, "http://127.0.0.1:8080").unwrap();
+        let codium_after = parse_jsonc(&fs::read_to_string(&codium_path).unwrap()).unwrap();
+        assert!(codium_after.get("basalt-copilot.serverUrl").is_none());
+        assert_eq!(codium_after["editor.fontSize"], 14);
+
         // Verify backups were created under backups/editors
         let bak_count = fs::read_dir(root.join("backups").join("editors"))
             .unwrap()
             .count();
-        assert!(bak_count >= 6);
+        assert!(bak_count >= 7);
 
         let _ = fs::remove_dir_all(&root);
     }

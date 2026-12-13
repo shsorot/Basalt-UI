@@ -332,6 +332,7 @@ impl BasaltUiApp {
                                 if matches!(
                                     ed.kind,
                                     EditorKind::VsCode
+                                        | EditorKind::VsCodium
                                         | EditorKind::VsCodeInsiders
                                         | EditorKind::Cursor
                                         | EditorKind::Windsurf

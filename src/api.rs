@@ -3,7 +3,7 @@ use serde::{Deserialize, Deserializer};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -315,6 +315,8 @@ pub struct TelemetryState {
     pub server_logs: VecDeque<ApiLogLine>,
     pub last_log_id: u64,
     pub action_message: Option<String>,
+    pub action_is_error: bool,
+    pub action_updated_at: Option<Instant>,
     pub action_busy: bool,
 }
 
@@ -329,6 +331,8 @@ impl Default for TelemetryState {
             server_logs: VecDeque::with_capacity(600),
             last_log_id: 0,
             action_message: None,
+            action_is_error: false,
+            action_updated_at: None,
             action_busy: false,
         }
     }
@@ -472,6 +476,37 @@ pub fn spawn_poller(
     });
 }
 
+pub fn extract_error_detail(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let extracted = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message").or_else(|| e.as_str().map(|_| e)))
+                .and_then(|m| m.as_str())
+                .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                .or_else(|| v.get("reason").and_then(|m| m.as_str()))
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| trimmed.to_string());
+
+    let single_line: String = extracted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    const MAX_CHARS: usize = 600;
+    if single_line.chars().count() > MAX_CHARS {
+        let mut out: String = single_line.chars().take(MAX_CHARS).collect();
+        out.push('…');
+        out
+    } else {
+        single_line
+    }
+}
+
 pub fn post_control_async(
     base_url: String,
     endpoint: &'static str,
@@ -482,13 +517,15 @@ pub fn post_control_async(
     {
         let mut st = state.lock().unwrap();
         st.action_busy = true;
+        st.action_is_error = false;
         st.action_message = Some(format!("{label}..."));
+        st.action_updated_at = Some(Instant::now());
     }
     thread::spawn(move || {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(300))
             .build();
-        let msg = match client {
+        let (msg, is_error) = match client {
             Ok(c) => {
                 let url = format!("{}{}", base_url.trim_end_matches('/'), endpoint);
                 match c.post(url).json(&body).send() {
@@ -496,19 +533,27 @@ pub fn post_control_async(
                         let code = resp.status();
                         let txt = resp.text().unwrap_or_default();
                         if code.is_success() {
-                            format!("{label}: OK")
+                            (format!("{label}: OK"), false)
                         } else {
-                            format!("{label} failed (HTTP {code}): {}", &txt[..txt.len().min(180)])
+                            let detail = extract_error_detail(&txt);
+                            let formatted = if detail.is_empty() {
+                                format!("{label} failed (HTTP {})", code.as_u16())
+                            } else {
+                                format!("{label} failed (HTTP {}): {detail}", code.as_u16())
+                            };
+                            (formatted, true)
                         }
                     }
-                    Err(e) => format!("{label} error: {e}"),
+                    Err(e) => (format!("{label} error: {e}"), true),
                 }
             }
-            Err(e) => format!("HTTP client error: {e}"),
+            Err(e) => (format!("HTTP client error: {e}"), true),
         };
         let mut st = state.lock().unwrap();
         st.action_busy = false;
+        st.action_is_error = is_error;
         st.action_message = Some(msg);
+        st.action_updated_at = Some(Instant::now());
     });
 }
 
@@ -536,5 +581,18 @@ mod tests {
         assert_eq!(parsed.service.as_deref(), Some("basalt"));
         assert!(parsed.loaded);
         assert_eq!(parsed.machine.unwrap().gpu.unwrap().power_w, 0.0);
+    }
+
+    #[test]
+    fn extract_error_detail_unwraps_json_and_handles_unicode() {
+        let json_err = r#"{"error": {"type": "server_error", "message": "Model did not start:\n  bad flag"}}"#;
+        assert_eq!(extract_error_detail(json_err), "Model did not start: bad flag");
+
+        let unicode_long = "é—·".repeat(300);
+        let out = extract_error_detail(&unicode_long);
+        assert!(out.ends_with('…'));
+        assert_eq!(out.chars().count(), 601);
+
+        assert_eq!(extract_error_detail("   "), "");
     }
 }
