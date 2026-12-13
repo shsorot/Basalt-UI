@@ -6,6 +6,7 @@ mod convert;
 mod editors;
 mod hf;
 mod icon_art;
+mod markdown;
 mod prereqs;
 mod process;
 mod schema;
@@ -57,6 +58,12 @@ pub(crate) enum Tab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HfRightView {
+    Files,
+    ModelCard,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsSubTab {
     EngineShared,
     Models,
@@ -87,6 +94,10 @@ pub(crate) struct BasaltUiApp {
     pub(crate) hf_query: String,
     pub(crate) hf_basalt_only: bool,
     pub(crate) hf_sort: String,
+    pub(crate) hf_right_view: HfRightView,
+    pub(crate) hf_card_popout_open: bool,
+    pub(crate) hf_card_show_raw: bool,
+    pub(crate) hf_card_copied_code: Option<(usize, Instant)>,
     pub(crate) local_models: Vec<(String, u64)>,
     pub(crate) install_filename: String,
     pub(crate) install_alias: String,
@@ -183,6 +194,10 @@ impl BasaltUiApp {
             hf_query: String::new(),
             hf_basalt_only: true,
             hf_sort: "downloads".to_string(),
+            hf_right_view: HfRightView::Files,
+            hf_card_popout_open: false,
+            hf_card_show_raw: false,
+            hf_card_copied_code: None,
             local_models,
             install_filename: String::new(),
             install_alias: String::new(),

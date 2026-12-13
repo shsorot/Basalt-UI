@@ -9,8 +9,8 @@ pub use patch::{
     remove_codex_basalt_toml, remove_hermes_basalt_yaml, strip_jsonc,
 };
 pub use write::{
-    configure_editor, install_vscode_extension, reload_opencode, remove_basalt_from_editor,
-    reveal_in_explorer,
+    configure_editor, install_openvsx_extension, install_vscode_extension, reload_opencode,
+    remove_basalt_from_editor, reveal_in_explorer,
 };
 
 use crate::api::V1Status;
@@ -316,10 +316,10 @@ impl EditorKind {
             EditorKind::OpenCode | EditorKind::HermesAgent | EditorKind::ContinueExt => "OpenAI /v1",
             EditorKind::Zed => "llama.cpp native",
             EditorKind::VsCode
-            | EditorKind::VsCodium
             | EditorKind::VsCodeInsiders
             | EditorKind::Cursor
             | EditorKind::Windsurf => "Basalt Provider Ext",
+            EditorKind::VsCodium => "Open VSX Chat (OpenCode / Continue)",
             EditorKind::ClaudeCode => "Anthropic /v1/messages",
             EditorKind::CodexCli => "OpenAI Responses /v1",
         }
@@ -332,6 +332,15 @@ pub enum EditorSyncStatus {
     NotConfigured,
     OutOfSync,
     Synced,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VscodiumExtensions {
+    pub opencode_chat: Option<String>,
+    pub continue_ext: Option<String>,
+    pub opencode_cli_path: Option<PathBuf>,
+    pub opencode_config_path: Option<PathBuf>,
+    pub continue_config_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -351,6 +360,7 @@ pub struct DetectedEditor {
     pub extension_installed: Option<String>,
     pub vsix_available: Option<PathBuf>,
     pub cli_path: Option<PathBuf>,
+    pub vscodium_exts: VscodiumExtensions,
     pub note: Option<String>,
     pub warning: Option<String>,
 }

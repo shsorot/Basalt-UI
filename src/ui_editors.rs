@@ -1,7 +1,8 @@
 use crate::api::TelemetryState;
 use crate::editors::{
-    configure_editor, install_vscode_extension, normalize_base_url, openai_v1_url, reload_opencode,
-    remove_basalt_from_editor, reveal_in_explorer, DetectedEditor, EditorKind, EditorSyncStatus,
+    configure_editor, install_openvsx_extension, install_vscode_extension, normalize_base_url,
+    openai_v1_url, reload_opencode, remove_basalt_from_editor, reveal_in_explorer, DetectedEditor,
+    EditorKind, EditorSyncStatus,
 };
 use crate::theme::{
     accent_button, ACCENT, BASALT_900, BASALT_950, ERR, FG, FG_2, FG_3, GLASS, LINE, LINE_SOFT,
@@ -239,6 +240,7 @@ impl BasaltUiApp {
             Configure(usize),
             Remove(usize),
             InstallVsix(usize),
+            InstallOpenVsx(usize, &'static str, &'static str),
             ReloadOpenCode(usize),
             RevealConfig(PathBuf),
         }
@@ -329,10 +331,40 @@ impl BasaltUiApp {
                                     }
                                 }
 
+                                if ed.kind == EditorKind::VsCodium && ed.cli_path.is_some() {
+                                    if ed.vscodium_exts.continue_ext.is_none() {
+                                        if ui
+                                            .small_button(RichText::new("Install Continue").color(ACCENT))
+                                            .on_hover_text("Install Continue chat & autocomplete extension in VSCodium from Open VSX (Continue.continue)")
+                                            .clicked()
+                                        {
+                                            pending_action = Some(EditorAction::InstallOpenVsx(
+                                                idx,
+                                                "Continue.continue",
+                                                "Continue",
+                                            ));
+                                        }
+                                    }
+                                    if ed.vscodium_exts.opencode_chat.is_none()
+                                        && ed.vscodium_exts.opencode_cli_path.is_some()
+                                    {
+                                        if ui
+                                            .small_button(RichText::new("Install OpenCode Chat").color(ACCENT))
+                                            .on_hover_text("Install OpenCode Chat sidebar extension in VSCodium from Open VSX (kwickramasekara.opencode-chat-unofficial)")
+                                            .clicked()
+                                        {
+                                            pending_action = Some(EditorAction::InstallOpenVsx(
+                                                idx,
+                                                "kwickramasekara.opencode-chat-unofficial",
+                                                "OpenCode Chat",
+                                            ));
+                                        }
+                                    }
+                                }
+
                                 if matches!(
                                     ed.kind,
                                     EditorKind::VsCode
-                                        | EditorKind::VsCodium
                                         | EditorKind::VsCodeInsiders
                                         | EditorKind::Cursor
                                         | EditorKind::Windsurf
@@ -501,6 +533,22 @@ impl BasaltUiApp {
                                 Ok(msg) => {
                                     self.refresh_editors(snap.status.as_ref());
                                     self.notify(format!("Extension installed: {msg}"), OK);
+                                }
+                                Err(e) => self.notify(e, ERR),
+                            }
+                        }
+                    }
+                }
+                EditorAction::InstallOpenVsx(idx, ext_id, label) => {
+                    if let Some(ed) = self.detected_editors.get(idx).cloned() {
+                        if let Some(cli) = &ed.cli_path {
+                            match install_openvsx_extension(cli, ext_id) {
+                                Ok(msg) => {
+                                    self.refresh_editors(snap.status.as_ref());
+                                    self.notify(
+                                        format!("Installed {label} in VSCodium ({msg}). Click Sync / Configure to wire Basalt."),
+                                        OK,
+                                    );
                                 }
                                 Err(e) => self.notify(e, ERR),
                             }

@@ -7,7 +7,7 @@ use super::patch::{
 use super::patch::{inspect_codex_toml, inspect_hermes_yaml};
 #[cfg(test)]
 use super::{
-    detect_editors, extract_basalt_models, BasaltModelInfo, EditorSyncStatus,
+    detect_editors, extract_basalt_models, BasaltModelInfo, EditorSyncStatus, VscodiumExtensions,
 };
 use super::{normalize_base_url, openai_v1_url, ConfigureOptions, DetectedEditor, EditorKind};
 use chrono::Local;
@@ -50,6 +50,142 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn write_opencode_config(
+    basalt_root: &Path,
+    config_path: &Path,
+    opts: &ConfigureOptions,
+    v1_url: &str,
+    api_key: &str,
+    default_id: &str,
+) -> Result<(), String> {
+    ensure_parent_dir(config_path)?;
+    let _bak = backup_editor_config(basalt_root, EditorKind::OpenCode, config_path)?;
+    let existing = fs::read_to_string(config_path).unwrap_or_default();
+
+    let parsed_existing = parse_jsonc(&existing).ok();
+    let existing_models = parsed_existing
+        .as_ref()
+        .and_then(|v| v.get("providers"))
+        .and_then(|p| p.get("basalt"))
+        .and_then(|b| b.get("models"))
+        .and_then(|m| m.as_object());
+
+    let mut models_map = Map::new();
+    for m in &opts.models {
+        // Preserve user-customized display name if already present
+        let nice_name = existing_models
+            .and_then(|em| em.get(&m.id))
+            .and_then(|entry| entry.get("name"))
+            .and_then(|n| n.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{} ({})", m.id, m.ctx_label()));
+        let inputs = if m.supports_vision {
+            json!(["text", "image"])
+        } else {
+            json!(["text"])
+        };
+        let efforts = if m.family == "qwen4" {
+            json!(["low", "high", "xhigh"])
+        } else {
+            json!(["low", "high"])
+        };
+        models_map.insert(
+            m.id.clone(),
+            json!({
+                "modelID": m.id,
+                "name": nice_name,
+                "family": m.family,
+                "capabilities": {
+                    "tools": m.supports_tools,
+                    "input": inputs,
+                    "output": ["text"],
+                    "reasoning": {
+                        "supported": true,
+                        "effort": efforts
+                    }
+                },
+                "compatibility": {
+                    "reasoningField": "reasoning_content"
+                },
+                "limit": {
+                    "context": m.max_context,
+                    "output": m.max_output
+                },
+                "cost": {
+                    "input": 0,
+                    "output": 0
+                }
+            }),
+        );
+    }
+
+    let basalt_provider = json!({
+        "name": "Basalt (Local)",
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {
+            "baseURL": v1_url,
+            "apiKey": api_key,
+            "headerTimeout": 600000,
+            "chunkTimeout": false
+        },
+        "models": Value::Object(models_map)
+    });
+
+    let mut updated = jsonc_upsert_path(&existing, &["providers", "basalt"], &basalt_provider)?;
+    if opts.set_as_default {
+        updated = jsonc_upsert_path(&updated, &["model"], &json!(format!("basalt/{default_id}")))?;
+    }
+    fs::write(config_path, updated).map_err(|e| format!("Write failed: {e}"))?;
+    Ok(())
+}
+
+fn write_continue_config(
+    basalt_root: &Path,
+    config_path: &Path,
+    opts: &ConfigureOptions,
+    v1_url: &str,
+    api_key: &str,
+) -> Result<(), String> {
+    ensure_parent_dir(config_path)?;
+    let _bak = backup_editor_config(basalt_root, EditorKind::ContinueExt, config_path)?;
+    let existing = fs::read_to_string(config_path).unwrap_or_default();
+
+    let parsed = if existing.trim().is_empty() {
+        json!({ "models": [] })
+    } else {
+        parse_jsonc(&existing)?
+    };
+    let mut preserved: Vec<Value> = parsed
+        .get("models")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| {
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let api_base = item.get("apiBase").and_then(|v| v.as_str()).unwrap_or("");
+            let k = item.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
+            !(title.starts_with("Basalt:") || k == "basalt-local" || urls_match(Some(api_base), v1_url))
+        })
+        .collect();
+
+    for m in &opts.models {
+        preserved.push(json!({
+            "title": m.display_name(),
+            "provider": "openai",
+            "model": m.id,
+            "apiBase": v1_url,
+            "apiKey": api_key,
+            "contextLength": m.max_context,
+            "useLegacyCompletionsEndpoint": false
+        }));
+    }
+
+    let updated = jsonc_upsert_path(&existing, &["models"], &Value::Array(preserved))?;
+    fs::write(config_path, updated).map_err(|e| format!("Write failed: {e}"))?;
+    Ok(())
+}
+
 pub fn configure_editor(
     basalt_root: &Path,
     editor: &DetectedEditor,
@@ -58,9 +194,6 @@ pub fn configure_editor(
     if opts.models.is_empty() {
         return Err("No Basalt models selected to configure.".into());
     }
-    ensure_parent_dir(&editor.config_path)?;
-    let _bak = backup_editor_config(basalt_root, editor.kind, &editor.config_path)?;
-    let existing = fs::read_to_string(&editor.config_path).unwrap_or_default();
 
     let norm_base = normalize_base_url(&opts.base_url);
     let v1_url = openai_v1_url(&norm_base);
@@ -75,87 +208,74 @@ pub fn configure_editor(
         .or_else(|| opts.models.first().map(|m| m.id.clone()))
         .unwrap();
 
-    match editor.kind {
-        EditorKind::OpenCode => {
-            let parsed_existing = parse_jsonc(&existing).ok();
-            let existing_models = parsed_existing
-                .as_ref()
-                .and_then(|v| v.get("providers"))
-                .and_then(|p| p.get("basalt"))
-                .and_then(|b| b.get("models"))
-                .and_then(|m| m.as_object());
+    if editor.kind == EditorKind::OpenCode {
+        write_opencode_config(basalt_root, &editor.config_path, opts, &v1_url, api_key, &default_id)?;
+        return Ok(format!(
+            "OpenCode configured with {} Basalt model(s) (backup saved).",
+            opts.models.len()
+        ));
+    }
 
-            let mut models_map = Map::new();
-            for m in &opts.models {
-                // Preserve user-customized display name if already present
-                let nice_name = existing_models
-                    .and_then(|em| em.get(&m.id))
-                    .and_then(|entry| entry.get("name"))
-                    .and_then(|n| n.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("{} ({})", m.id, m.ctx_label()));
-                let inputs = if m.supports_vision {
-                    json!(["text", "image"])
-                } else {
-                    json!(["text"])
-                };
-                let efforts = if m.family == "qwen4" {
-                    json!(["low", "high", "xhigh"])
-                } else {
-                    json!(["low", "high"])
-                };
-                models_map.insert(
-                    m.id.clone(),
-                    json!({
-                        "modelID": m.id,
-                        "name": nice_name,
-                        "family": m.family,
-                        "capabilities": {
-                            "tools": m.supports_tools,
-                            "input": inputs,
-                            "output": ["text"],
-                            "reasoning": {
-                                "supported": true,
-                                "effort": efforts
-                            }
-                        },
-                        "compatibility": {
-                            "reasoningField": "reasoning_content"
-                        },
-                        "limit": {
-                            "context": m.max_context,
-                            "output": m.max_output
-                        },
-                        "cost": {
-                            "input": 0,
-                            "output": 0
-                        }
-                    }),
-                );
+    if editor.kind == EditorKind::ContinueExt {
+        write_continue_config(basalt_root, &editor.config_path, opts, &v1_url, api_key)?;
+        return Ok(format!(
+            "Continue configured with {} Basalt model(s) (backup saved).",
+            opts.models.len()
+        ));
+    }
+
+    if editor.kind == EditorKind::VsCodium {
+        let mut steps = Vec::new();
+        let exts = &editor.vscodium_exts;
+
+        if exts.opencode_chat.is_some() {
+            if let Some(cli) = &exts.opencode_cli_path {
+                ensure_parent_dir(&editor.config_path)?;
+                let _bak = backup_editor_config(basalt_root, editor.kind, &editor.config_path)?;
+                let existing = fs::read_to_string(&editor.config_path).unwrap_or_default();
+                let updated = jsonc_upsert_path(
+                    &existing,
+                    &["opencode.path"],
+                    &json!(cli.display().to_string()),
+                )?;
+                fs::write(&editor.config_path, updated).map_err(|e| format!("Write failed: {e}"))?;
+                steps.push("opencode.path set in VSCodium settings.json".to_string());
             }
-
-            let basalt_provider = json!({
-                "name": "Basalt (Local)",
-                "package": "@opencode/ai/providers/openai-compatible",
-                "settings": {
-                    "baseURL": v1_url,
-                    "apiKey": api_key,
-                    "headerTimeout": 600000,
-                    "chunkTimeout": false
-                },
-                "models": Value::Object(models_map)
-            });
-
-            let mut updated = jsonc_upsert_path(&existing, &["providers", "basalt"], &basalt_provider)?;
-            if opts.set_as_default {
-                updated = jsonc_upsert_path(&updated, &["model"], &json!(format!("basalt/{default_id}")))?;
+            if let Some(oc_cfg) = &exts.opencode_config_path {
+                write_opencode_config(basalt_root, oc_cfg, opts, &v1_url, api_key, &default_id)?;
+                steps.push(format!("OpenCode synced ({} model(s))", opts.models.len()));
             }
-            fs::write(&editor.config_path, updated).map_err(|e| format!("Write failed: {e}"))?;
-            Ok(format!(
-                "OpenCode configured with {} Basalt model(s) (backup saved).",
-                opts.models.len()
-            ))
+            if let Some(cli) = &exts.opencode_cli_path {
+                let _ = reload_opencode(cli);
+            }
         }
+
+        if exts.continue_ext.is_some() {
+            if let Some(cont_cfg) = &exts.continue_config_path {
+                write_continue_config(basalt_root, cont_cfg, opts, &v1_url, api_key)?;
+                steps.push(format!("Continue synced ({} model(s))", opts.models.len()));
+            }
+        }
+
+        if steps.is_empty() {
+            if let Some(cont_cfg) = &exts.continue_config_path {
+                write_continue_config(basalt_root, cont_cfg, opts, &v1_url, api_key)?;
+            }
+            return Ok(format!(
+                "Pre-synced Continue config with {} Basalt model(s). Click 'Install Continue' or 'Install OpenCode Chat' to add a Chat sidebar to VSCodium.",
+                opts.models.len()
+            ));
+        }
+
+        return Ok(format!("VSCodium configured: {}.", steps.join(" + ")));
+    }
+
+    ensure_parent_dir(&editor.config_path)?;
+    let _bak = backup_editor_config(basalt_root, editor.kind, &editor.config_path)?;
+    let existing = fs::read_to_string(&editor.config_path).unwrap_or_default();
+
+    match editor.kind {
+        EditorKind::OpenCode | EditorKind::ContinueExt | EditorKind::VsCodium => unreachable!(),
 
         EditorKind::Zed => {
             let parsed_existing = parse_jsonc(&existing).ok();
@@ -221,7 +341,6 @@ pub fn configure_editor(
         }
 
         EditorKind::VsCode
-        | EditorKind::VsCodium
         | EditorKind::VsCodeInsiders
         | EditorKind::Cursor
         | EditorKind::Windsurf => {
@@ -253,46 +372,6 @@ pub fn configure_editor(
             fs::write(&editor.config_path, updated).map_err(|e| format!("Write failed: {e}"))?;
             Ok(format!(
                 "Hermes Agent config.yaml updated with {} Basalt model(s) (backup saved).",
-                opts.models.len()
-            ))
-        }
-
-        EditorKind::ContinueExt => {
-            let parsed = if existing.trim().is_empty() {
-                json!({ "models": [] })
-            } else {
-                parse_jsonc(&existing)?
-            };
-            let mut preserved: Vec<Value> = parsed
-                .get("models")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|item| {
-                    let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                    let api_base = item.get("apiBase").and_then(|v| v.as_str()).unwrap_or("");
-                    let k = item.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
-                    !(title.starts_with("Basalt:") || k == "basalt-local" || urls_match(Some(api_base), &v1_url))
-                })
-                .collect();
-
-            for m in &opts.models {
-                preserved.push(json!({
-                    "title": m.display_name(),
-                    "provider": "openai",
-                    "model": m.id,
-                    "apiBase": v1_url,
-                    "apiKey": api_key,
-                    "contextLength": m.max_context,
-                    "useLegacyCompletionsEndpoint": false
-                }));
-            }
-
-            let updated = jsonc_upsert_path(&existing, &["models"], &Value::Array(preserved))?;
-            fs::write(&editor.config_path, updated).map_err(|e| format!("Write failed: {e}"))?;
-            Ok(format!(
-                "Continue configured with {} Basalt model(s) (backup saved).",
                 opts.models.len()
             ))
         }
@@ -365,8 +444,33 @@ pub fn remove_basalt_from_editor(
                 Ok("Zed had no llama.cpp provider entry.".into())
             }
         }
+        EditorKind::VsCodium => {
+            let mut updated = existing;
+            let mut count = 0;
+            for key in [
+                "opencode.path",
+                "basalt-copilot.serverUrl",
+                "basalt-copilot.maxOutputTokens",
+                "basalt-copilot.requestTimeoutMs",
+                "basalt-copilot.enableToolCalling",
+                "basalt-copilot.showThinking",
+            ] {
+                let (next, rem) = jsonc_remove_path(&updated, &[key])?;
+                updated = next;
+                if rem {
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                fs::write(&editor.config_path, updated).map_err(|e| e.to_string())?;
+                Ok(format!(
+                    "Removed {count} Basalt/OpenCode setting(s) from VSCodium settings.json (backup saved)."
+                ))
+            } else {
+                Ok("No explicit Basalt/OpenCode settings found in VSCodium settings.json.".into())
+            }
+        }
         EditorKind::VsCode
-        | EditorKind::VsCodium
         | EditorKind::VsCodeInsiders
         | EditorKind::Cursor
         | EditorKind::Windsurf => {
@@ -462,22 +566,41 @@ pub fn remove_basalt_from_editor(
     }
 }
 
-pub fn install_vscode_extension(cli: &Path, vsix: &Path) -> Result<String, String> {
-    let mut cmd = if cfg!(windows)
-        && cli
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-            .unwrap_or(false)
+fn run_vscode_cli_install(cli: &Path, target: &str, force: bool) -> Result<String, String> {
+    #[cfg(windows)]
+    let mut cmd = if cli
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+        .unwrap_or(false)
     {
         let mut c = Command::new("cmd");
-        c.args(["/C", &cli.display().to_string(), "--install-extension", &vsix.display().to_string(), "--force"]);
+        let force_flag = if force { " --force" } else { "" };
+        c.raw_arg(format!(
+            "/C \"\"{}\" --install-extension \"{}\"{force_flag}\"",
+            cli.display(),
+            target
+        ));
         c
     } else {
         let mut c = Command::new(cli);
-        c.args(["--install-extension", &vsix.display().to_string(), "--force"]);
+        c.args(["--install-extension", target]);
+        if force {
+            c.arg("--force");
+        }
         c
     };
+
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new(cli);
+        c.args(["--install-extension", target]);
+        if force {
+            c.arg("--force");
+        }
+        c
+    };
+
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -485,10 +608,25 @@ pub fn install_vscode_extension(cli: &Path, vsix: &Path) -> Result<String, Strin
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if out.status.success() {
-        Ok(if stdout.is_empty() { "installed".into() } else { stdout.lines().last().unwrap_or("installed").to_string() })
+        Ok(if stdout.is_empty() {
+            "installed".into()
+        } else {
+            stdout.lines().last().unwrap_or("installed").to_string()
+        })
     } else {
-        Err(format!("Extension install failed: {}", if stderr.is_empty() { stdout } else { stderr }))
+        Err(format!(
+            "Extension install failed: {}",
+            if stderr.is_empty() { stdout } else { stderr }
+        ))
     }
+}
+
+pub fn install_vscode_extension(cli: &Path, vsix: &Path) -> Result<String, String> {
+    run_vscode_cli_install(cli, &vsix.display().to_string(), true)
+}
+
+pub fn install_openvsx_extension(cli: &Path, extension_id: &str) -> Result<String, String> {
+    run_vscode_cli_install(cli, extension_id, false)
 }
 
 pub fn reload_opencode(cli: &Path) -> Result<String, String> {
@@ -672,6 +810,7 @@ mod tests {
             extension_installed: None,
             vsix_available: None,
             cli_path: None,
+            vscodium_exts: VscodiumExtensions::default(),
             note: None,
             warning: None,
         };
@@ -754,20 +893,38 @@ mod tests {
         assert!(ci.has_basalt_provider);
         assert_eq!(ci.model_provider.as_deref(), Some("basalt"));
 
-        // 7. VSCodium (comment-preserving settings.json configure & remove)
+        // 7. VSCodium (OpenCode Chat + Continue Open VSX bridges)
         let codium_path = root.join("vscodium_settings.json");
-        fs::write(&codium_path, "{\n  // keep VSCodium comment\n  \"editor.fontSize\": 14\n}\n").unwrap();
+        let codium_oc_cfg = root.join("vscodium_opencode.jsonc");
+        let codium_cont_cfg = root.join("vscodium_continue.json");
+        let fake_oc_cli = root.join("opencode-cli.exe");
+        fs::write(&codium_path, "{\n  // keep VSCodium comment\n  \"editor.fontSize\": 14,\n  \"basalt-copilot.serverUrl\": \"http://old\"\n}\n").unwrap();
+        fs::write(&codium_oc_cfg, "{\n  // keep OC comment\n  \"providers\": {}\n}\n").unwrap();
+        fs::write(&codium_cont_cfg, "{\n  \"models\": [{ \"title\": \"Cloud\", \"provider\": \"openai\", \"model\": \"gpt-5\" }]\n}\n").unwrap();
         let mut codium_ed = oc_ed.clone();
         codium_ed.kind = EditorKind::VsCodium;
         codium_ed.config_path = codium_path.clone();
+        codium_ed.vscodium_exts = VscodiumExtensions {
+            opencode_chat: Some("kwickramasekara.opencode-chat-unofficial-2.11.0".into()),
+            continue_ext: Some("continue.continue-1.0.0".into()),
+            opencode_cli_path: Some(fake_oc_cli.clone()),
+            opencode_config_path: Some(codium_oc_cfg.clone()),
+            continue_config_path: Some(codium_cont_cfg.clone()),
+        };
         configure_editor(&root, &codium_ed, &opts).expect("configure vscodium");
         let codium_txt = fs::read_to_string(&codium_path).unwrap();
         assert!(codium_txt.contains("// keep VSCodium comment"));
         let codium_val = parse_jsonc(&codium_txt).unwrap();
-        assert_eq!(codium_val["basalt-copilot.serverUrl"], "http://127.0.0.1:8080");
+        assert_eq!(codium_val["opencode.path"], fake_oc_cli.display().to_string());
         assert_eq!(codium_val["editor.fontSize"], 14);
+        let codium_oc_val = parse_jsonc(&fs::read_to_string(&codium_oc_cfg).unwrap()).unwrap();
+        assert!(codium_oc_val["providers"]["basalt"]["models"].get("Qwen4-35B-A3B").is_some());
+        let codium_cont_val = parse_jsonc(&fs::read_to_string(&codium_cont_cfg).unwrap()).unwrap();
+        assert_eq!(codium_cont_val["models"].as_array().unwrap().len(), 3);
+
         remove_basalt_from_editor(&root, &codium_ed, "http://127.0.0.1:8080").unwrap();
         let codium_after = parse_jsonc(&fs::read_to_string(&codium_path).unwrap()).unwrap();
+        assert!(codium_after.get("opencode.path").is_none());
         assert!(codium_after.get("basalt-copilot.serverUrl").is_none());
         assert_eq!(codium_after["editor.fontSize"], 14);
 
@@ -814,7 +971,16 @@ mod tests {
                 let live_val: Value = serde_json::from_str(&raw).unwrap();
                 let live_models = extract_basalt_models(Some(&live_val), None);
                 assert!(!live_models.is_empty());
-                let _detected = detect_editors(&root, "http://127.0.0.1:8080", &live_models);
+                let detected = detect_editors(&root, "http://127.0.0.1:8080", &live_models);
+                for ed in detected.iter().filter(|e| e.detected) {
+                    println!(
+                        "DETECTED: {} | status={:?} | details={} | warn={:?}",
+                        ed.kind.display_name(),
+                        ed.status,
+                        ed.detection_details,
+                        ed.warning
+                    );
+                }
             }
         }
     }

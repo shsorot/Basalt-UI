@@ -1,7 +1,7 @@
 use super::patch::{inspect_codex_toml, inspect_hermes_yaml, parse_jsonc};
 use super::{
     normalize_base_url, openai_v1_url, BasaltModelInfo, DetectedEditor, EditorKind,
-    EditorSyncStatus,
+    EditorSyncStatus, VscodiumExtensions,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -56,14 +56,46 @@ fn find_vsix_in_basalt(basalt_root: &Path) -> Option<PathBuf> {
 }
 
 fn find_basalt_vscode_ext(ext_root: &Path) -> Option<String> {
+    find_extension_by_prefixes(ext_root, &["local.basalt-copilot-provider-"])
+}
+
+fn find_extension_by_prefixes(ext_root: &Path, prefixes: &[&str]) -> Option<String> {
     let entries = fs::read_dir(ext_root).ok()?;
     for e in entries.flatten() {
+        if !e.path().is_dir() {
+            continue;
+        }
         let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with("local.basalt-copilot-provider-") && e.path().is_dir() {
+        let lower = name.to_ascii_lowercase();
+        if prefixes.iter().any(|p| lower.starts_with(&p.to_ascii_lowercase())) {
             return Some(name);
         }
     }
     None
+}
+
+pub(super) fn opencode_config_path(home: &Path) -> PathBuf {
+    let dir = home.join(".config").join("opencode");
+    let jsonc = dir.join("opencode.jsonc");
+    let json = dir.join("opencode.json");
+    if jsonc.exists() || !json.exists() {
+        jsonc
+    } else {
+        json
+    }
+}
+
+pub(super) fn find_opencode_cli(local: &Path) -> Option<PathBuf> {
+    let desktop_cli = local
+        .join("Programs")
+        .join("ai.opencode.desktop")
+        .join("resources")
+        .join("opencode-cli.exe");
+    if desktop_cli.is_file() {
+        Some(desktop_cli)
+    } else {
+        find_in_path(&["opencode-cli.exe", "opencode.exe", "opencode.cmd", "opencode"])
+    }
 }
 
 fn compute_model_diff(
@@ -126,46 +158,7 @@ pub fn detect_editors(
                 models,
                 vsix.as_ref(),
             ),
-            EditorKind::VsCodium => {
-                let codium_cfg = if cfg!(target_os = "macos") {
-                    home.join("Library")
-                        .join("Application Support")
-                        .join("VSCodium")
-                        .join("User")
-                        .join("settings.json")
-                } else if cfg!(windows) {
-                    roaming.join("VSCodium").join("User").join("settings.json")
-                } else {
-                    home.join(".config")
-                        .join("VSCodium")
-                        .join("User")
-                        .join("settings.json")
-                };
-                let codium_clis: Vec<PathBuf> = if cfg!(windows) {
-                    vec![
-                        PathBuf::from(r"C:\Program Files\VSCodium\bin\codium.cmd"),
-                        local.join("Programs").join("VSCodium").join("bin").join("codium.cmd"),
-                    ]
-                } else if cfg!(target_os = "macos") {
-                    vec![PathBuf::from("/Applications/VSCodium.app/Contents/Resources/app/bin/codium")]
-                } else {
-                    vec![
-                        PathBuf::from("/usr/bin/codium"),
-                        PathBuf::from("/usr/share/codium/bin/codium"),
-                        PathBuf::from("/snap/bin/codium"),
-                    ]
-                };
-                detect_vscode_family(
-                    EditorKind::VsCodium,
-                    codium_cfg,
-                    home.join(".vscode-oss").join("extensions"),
-                    &codium_clis,
-                    &["codium.cmd", "codium.exe", "codium"],
-                    &norm_base,
-                    models,
-                    vsix.as_ref(),
-                )
-            }
+            EditorKind::VsCodium => detect_vscodium(&home, &roaming, &local, &v1_url, models),
             EditorKind::VsCodeInsiders => detect_vscode_family(
                 EditorKind::VsCodeInsiders,
                 roaming.join("Code - Insiders").join("User").join("settings.json"),
@@ -215,22 +208,9 @@ fn detect_opencode(
     v1_url: &str,
     models: &[BasaltModelInfo],
 ) -> DetectedEditor {
-    let dir = home.join(".config").join("opencode");
-    let jsonc = dir.join("opencode.jsonc");
-    let json = dir.join("opencode.json");
-    let config_path = if jsonc.exists() || !json.exists() { jsonc } else { json };
+    let config_path = opencode_config_path(home);
     let config_exists = config_path.exists();
-
-    let desktop_cli = local
-        .join("Programs")
-        .join("ai.opencode.desktop")
-        .join("resources")
-        .join("opencode-cli.exe");
-    let cli_path = if desktop_cli.is_file() {
-        Some(desktop_cli)
-    } else {
-        find_in_path(&["opencode-cli.exe", "opencode.exe", "opencode.cmd", "opencode"])
-    };
+    let cli_path = find_opencode_cli(local);
     let app_dir_exists = local.join("Programs").join("ai.opencode.desktop").is_dir();
     let detected = config_exists || cli_path.is_some() || app_dir_exists;
 
@@ -304,6 +284,7 @@ fn detect_opencode(
         extension_installed: None,
         vsix_available: None,
         cli_path,
+        vscodium_exts: VscodiumExtensions::default(),
         note: Some("Preserves permissions, policies, MCP servers, Strata provider, and JSONC comments.".into()),
         warning: None,
     }
@@ -401,6 +382,7 @@ fn detect_zed(
         extension_installed: None,
         vsix_available: None,
         cli_path,
+        vscodium_exts: VscodiumExtensions::default(),
         note: Some("Configures language_models[\"llama.cpp\"] while keeping openai_compatible (e.g. Strata) and agent_servers intact.".into()),
         warning: None,
     }
@@ -502,8 +484,246 @@ fn detect_vscode_family(
         extension_installed: ext_installed,
         vsix_available: vsix.cloned(),
         cli_path,
+        vscodium_exts: VscodiumExtensions::default(),
         note,
         warning: None,
+    }
+}
+
+fn detect_vscodium(
+    home: &Path,
+    roaming: &Path,
+    local: &Path,
+    v1_url: &str,
+    models: &[BasaltModelInfo],
+) -> DetectedEditor {
+    let config_path = if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("VSCodium")
+            .join("User")
+            .join("settings.json")
+    } else if cfg!(windows) {
+        roaming.join("VSCodium").join("User").join("settings.json")
+    } else {
+        home.join(".config")
+            .join("VSCodium")
+            .join("User")
+            .join("settings.json")
+    };
+    let ext_root = home.join(".vscode-oss").join("extensions");
+    let candidate_clis: Vec<PathBuf> = if cfg!(windows) {
+        vec![
+            PathBuf::from(r"C:\Program Files\VSCodium\bin\codium.cmd"),
+            local.join("Programs").join("VSCodium").join("bin").join("codium.cmd"),
+        ]
+    } else if cfg!(target_os = "macos") {
+        vec![PathBuf::from(
+            "/Applications/VSCodium.app/Contents/Resources/app/bin/codium",
+        )]
+    } else {
+        vec![
+            PathBuf::from("/usr/bin/codium"),
+            PathBuf::from("/usr/share/codium/bin/codium"),
+            PathBuf::from("/snap/bin/codium"),
+        ]
+    };
+
+    let config_exists = config_path.exists();
+    let user_dir_exists = config_path.parent().map(|p| p.is_dir()).unwrap_or(false);
+    let cli_path = candidate_clis
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .or_else(|| find_in_path(&["codium.cmd", "codium.exe", "codium"]));
+
+    let opencode_chat = find_extension_by_prefixes(
+        &ext_root,
+        &["kwickramasekara.opencode-chat-unofficial-", "opencode-chat-"],
+    );
+    let continue_ext = find_extension_by_prefixes(&ext_root, &["continue.continue-"]);
+    let mut other_chat_exts = Vec::new();
+    for (prefix, label) in [
+        ("saoudrizwan.claude-dev-", "Cline"),
+        ("rooveterinaryinc.roo-cline-", "Roo Code"),
+        ("kilocode.kilo-code-", "Kilo Code"),
+    ] {
+        if find_extension_by_prefixes(&ext_root, &[prefix]).is_some() {
+            other_chat_exts.push(label.to_string());
+        }
+    }
+
+    let opencode_cli_path = find_opencode_cli(local);
+    let opencode_on_path = find_in_path(&["opencode.exe", "opencode.cmd", "opencode"]).is_some();
+    let oc_cfg_path = opencode_config_path(home);
+    let cont_cfg_path = home.join(".continue").join("config.json");
+
+    let mut opencode_path_configured = None;
+    if config_exists {
+        if let Ok(raw) = fs::read_to_string(&config_path) {
+            if let Ok(val) = parse_jsonc(&raw) {
+                opencode_path_configured = val
+                    .get("opencode.path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+        }
+    }
+
+    let detected = config_exists
+        || cli_path.is_some()
+        || user_dir_exists
+        || opencode_chat.is_some()
+        || continue_ext.is_some()
+        || !other_chat_exts.is_empty();
+
+    let mut details = Vec::new();
+    if cli_path.is_some() {
+        details.push("codium CLI".to_string());
+    }
+    if config_exists {
+        details.push("settings.json".to_string());
+    } else if user_dir_exists {
+        details.push("User profile".to_string());
+    }
+    if opencode_chat.is_some() {
+        details.push("OpenCode Chat ext".to_string());
+    }
+    if continue_ext.is_some() {
+        details.push("Continue ext".to_string());
+    }
+    for o in &other_chat_exts {
+        details.push(format!("{o} ext"));
+    }
+
+    let mut configured_url: Option<String> = None;
+    let mut configured_default: Option<String> = None;
+    let mut listed_models: Vec<String> = Vec::new();
+    let mut warning: Option<String> = None;
+
+    // Inspect OpenCode Chat bridge when installed
+    let mut oc_synced = false;
+    let mut oc_has_any = false;
+    if opencode_chat.is_some() {
+        let oc_path_valid = opencode_path_configured
+            .as_deref()
+            .map(|p| Path::new(p).is_file())
+            .unwrap_or(false)
+            || opencode_on_path;
+        let oc_ed = detect_opencode(home, local, v1_url, models);
+        if oc_ed.configured_url.is_some() {
+            configured_url = oc_ed.configured_url.clone();
+            oc_has_any = true;
+        }
+        if oc_ed.configured_default_model.is_some() {
+            configured_default = oc_ed.configured_default_model.clone();
+        }
+        listed_models = oc_ed.listed_models.clone();
+        if !oc_path_valid {
+            if opencode_cli_path.is_some() {
+                warning = Some(
+                    "OpenCode Chat is installed, but opencode CLI is not on PATH and opencode.path is unset in VSCodium settings.json — click Sync / Configure to set opencode.path automatically.".into(),
+                );
+            } else {
+                warning = Some(
+                    "OpenCode Chat is installed, but no opencode CLI executable was found. Install OpenCode or install the Continue extension below.".into(),
+                );
+            }
+        }
+        oc_synced = oc_path_valid && oc_ed.status == EditorSyncStatus::Synced;
+        if opencode_path_configured.is_some() {
+            oc_has_any = true;
+        }
+    }
+
+    // Inspect Continue bridge when installed
+    let mut cont_synced = false;
+    let mut cont_has_any = false;
+    if continue_ext.is_some() {
+        let cont_ed = detect_continue(home, v1_url, models);
+        if configured_url.is_none() {
+            configured_url = cont_ed.configured_url.clone();
+        }
+        if listed_models.is_empty() {
+            listed_models = cont_ed.listed_models.clone();
+        }
+        cont_has_any = matches!(
+            cont_ed.status,
+            EditorSyncStatus::Synced | EditorSyncStatus::OutOfSync
+        );
+        cont_synced = cont_ed.status == EditorSyncStatus::Synced;
+    }
+
+    let status = if !detected {
+        EditorSyncStatus::NotDetected
+    } else if opencode_chat.is_none() && continue_ext.is_none() {
+        EditorSyncStatus::NotConfigured
+    } else {
+        let all_synced = (opencode_chat.is_none() || oc_synced)
+            && (continue_ext.is_none() || cont_synced);
+        if all_synced {
+            EditorSyncStatus::Synced
+        } else if oc_has_any || cont_has_any || opencode_chat.is_some() || continue_ext.is_some() {
+            EditorSyncStatus::OutOfSync
+        } else {
+            EditorSyncStatus::NotConfigured
+        }
+    };
+
+    let (missing_models, stale_models) =
+        if matches!(status, EditorSyncStatus::NotConfigured | EditorSyncStatus::NotDetected) {
+            (models.iter().map(|m| m.id.clone()).collect(), Vec::new())
+        } else {
+            compute_model_diff(models, &listed_models)
+        };
+
+    let note = if opencode_chat.is_some() && continue_ext.is_some() {
+        Some("Syncs both OpenCode Chat (opencode.path + opencode.jsonc) and Continue (~/.continue/config.json) for VSCodium.".into())
+    } else if opencode_chat.is_some() {
+        Some("Uses the OpenCode Chat sidebar extension: sets opencode.path in VSCodium settings.json and syncs Basalt models in opencode.jsonc.".into())
+    } else if continue_ext.is_some() {
+        Some("Uses the Continue sidebar extension: syncs Basalt models into ~/.continue/config.json.".into())
+    } else if !other_chat_exts.is_empty() {
+        Some(format!(
+            "Detected {} in VSCodium (configure its OpenAI-compatible provider to {v1_url}), or click Install Continue / Install OpenCode Chat for automatic Basalt model sync.",
+            other_chat_exts.join(", ")
+        ))
+    } else {
+        Some("VSCodium ships no built-in Chat UI (unlike VS Code Copilot Chat). Click 'Install Continue' or 'Install OpenCode Chat' from Open VSX to add a local Basalt chat sidebar.".into())
+    };
+
+    let extension_installed = opencode_chat.clone().or_else(|| continue_ext.clone());
+
+    DetectedEditor {
+        kind: EditorKind::VsCodium,
+        detected,
+        detection_details: if details.is_empty() {
+            "Not installed".into()
+        } else {
+            details.join(" + ")
+        },
+        config_path,
+        config_exists,
+        status,
+        configured_url,
+        configured_default_model: configured_default,
+        listed_models,
+        dynamic_model_discovery: false,
+        missing_models,
+        stale_models,
+        extension_installed,
+        vsix_available: None,
+        cli_path,
+        vscodium_exts: VscodiumExtensions {
+            opencode_chat,
+            continue_ext,
+            opencode_cli_path,
+            opencode_config_path: Some(oc_cfg_path),
+            continue_config_path: Some(cont_cfg_path),
+        },
+        note,
+        warning,
     }
 }
 
@@ -593,6 +813,7 @@ fn detect_hermes(
         extension_installed: None,
         vsix_available: None,
         cli_path,
+        vscodium_exts: VscodiumExtensions::default(),
         note: Some("Surgically updates providers.basalt (with x-session-id affinity) while preserving all YAML comments.".into()),
         warning: None,
     }
@@ -669,6 +890,7 @@ fn detect_continue(home: &Path, v1_url: &str, models: &[BasaltModelInfo]) -> Det
         extension_installed: None,
         vsix_available: None,
         cli_path: None,
+        vscodium_exts: VscodiumExtensions::default(),
         note: Some("Syncs Basalt OpenAI-compatible entries in models[] while keeping non-Basalt models and autocomplete intact.".into()),
         warning: None,
     }
@@ -750,6 +972,7 @@ fn detect_claude_code(home: &Path, base_url: &str, models: &[BasaltModelInfo]) -
         extension_installed: None,
         vsix_available: None,
         cli_path,
+        vscodium_exts: VscodiumExtensions::default(),
         note: Some("Basalt natively serves Anthropic /v1/messages + count_tokens + session caching.".into()),
         warning: Some("Configuring Claude Code sets ANTHROPIC_BASE_URL to local Basalt (use 'Remove Basalt' anytime to switch back to Anthropic cloud).".into()),
     }
@@ -814,6 +1037,7 @@ fn detect_codex(home: &Path, v1_url: &str, models: &[BasaltModelInfo]) -> Detect
         extension_installed: None,
         vsix_available: None,
         cli_path,
+        vscodium_exts: VscodiumExtensions::default(),
         note: Some("Registers [model_providers.basalt] using Basalt's native OpenAI Responses API (/v1/responses).".into()),
         warning: None,
     }
