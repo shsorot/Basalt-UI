@@ -1,4 +1,7 @@
 use super::patch::{inspect_codex_toml, inspect_hermes_yaml, parse_jsonc};
+use super::unsloth::{
+    detect_running_unsloth_url, inspect_unsloth_db, resolve_unsloth_studio_root,
+};
 use super::{
     normalize_base_url, openai_v1_url, BasaltModelInfo, DetectedEditor, EditorKind,
     EditorSyncStatus, VscodiumExtensions,
@@ -159,6 +162,9 @@ pub fn detect_editors(
                 vsix.as_ref(),
             ),
             EditorKind::VsCodium => detect_vscodium(&home, &roaming, &local, &v1_url, models),
+            EditorKind::UnslothStudio => {
+                detect_unsloth_studio(&home, &roaming, &local, &v1_url, models)
+            }
             EditorKind::VsCodeInsiders => detect_vscode_family(
                 EditorKind::VsCodeInsiders,
                 roaming.join("Code - Insiders").join("User").join("settings.json"),
@@ -284,6 +290,7 @@ fn detect_opencode(
         extension_installed: None,
         vsix_available: None,
         cli_path,
+        web_url: None,
         vscodium_exts: VscodiumExtensions::default(),
         note: Some("Preserves permissions, policies, MCP servers, Strata provider, and JSONC comments.".into()),
         warning: None,
@@ -382,6 +389,7 @@ fn detect_zed(
         extension_installed: None,
         vsix_available: None,
         cli_path,
+        web_url: None,
         vscodium_exts: VscodiumExtensions::default(),
         note: Some("Configures language_models[\"llama.cpp\"] while keeping openai_compatible (e.g. Strata) and agent_servers intact.".into()),
         warning: None,
@@ -484,6 +492,7 @@ fn detect_vscode_family(
         extension_installed: ext_installed,
         vsix_available: vsix.cloned(),
         cli_path,
+        web_url: None,
         vscodium_exts: VscodiumExtensions::default(),
         note,
         warning: None,
@@ -715,6 +724,7 @@ fn detect_vscodium(
         extension_installed,
         vsix_available: None,
         cli_path,
+        web_url: None,
         vscodium_exts: VscodiumExtensions {
             opencode_chat,
             continue_ext,
@@ -723,6 +733,167 @@ fn detect_vscodium(
             continue_config_path: Some(cont_cfg_path),
         },
         note,
+        warning,
+    }
+}
+
+fn detect_unsloth_studio(
+    home: &Path,
+    roaming: &Path,
+    local: &Path,
+    v1_url: &str,
+    models: &[BasaltModelInfo],
+) -> DetectedEditor {
+    let studio_root = resolve_unsloth_studio_root(home);
+    let db_path = studio_root.join("studio.db");
+    let config_exists = db_path.is_file();
+
+    let desktop_candidates: Vec<PathBuf> = if cfg!(windows) {
+        vec![
+            local.join("Unsloth Studio (Desktop)").join("unsloth-studio.exe"),
+            local
+                .join("Programs")
+                .join("Unsloth Studio (Desktop)")
+                .join("unsloth-studio.exe"),
+            local.join("Programs").join("Unsloth").join("unsloth-studio.exe"),
+        ]
+    } else if cfg!(target_os = "macos") {
+        vec![PathBuf::from("/Applications/Unsloth.app/Contents/MacOS/Unsloth")]
+    } else {
+        vec![
+            home.join(".local").join("bin").join("unsloth-studio"),
+            PathBuf::from("/usr/bin/unsloth-studio"),
+        ]
+    };
+
+    let desktop_exe = desktop_candidates.into_iter().find(|p| p.is_file());
+    let venv_cli = if cfg!(windows) {
+        studio_root
+            .join("unsloth_studio")
+            .join("Scripts")
+            .join("unsloth.exe")
+    } else {
+        studio_root
+            .join("unsloth_studio")
+            .join("bin")
+            .join("unsloth")
+    };
+    let cli_path = desktop_exe
+        .clone()
+        .or_else(|| if venv_cli.is_file() { Some(venv_cli.clone()) } else { None })
+        .or_else(|| find_in_path(&["unsloth-studio.exe", "unsloth.exe", "unsloth"]));
+
+    let shell_dir_exists = if cfg!(windows) {
+        local.join("ai.unsloth.studio").is_dir() || roaming.join("ai.unsloth.studio").is_dir()
+    } else if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("ai.unsloth.studio")
+            .is_dir()
+    } else {
+        home.join(".config").join("ai.unsloth.studio").is_dir()
+            || home
+                .join(".local")
+                .join("share")
+                .join("ai.unsloth.studio")
+                .is_dir()
+    };
+
+    let web_url = detect_running_unsloth_url(&studio_root);
+    let detected = config_exists
+        || cli_path.is_some()
+        || shell_dir_exists
+        || studio_root.join(".unsloth-studio-owned").is_file();
+
+    let mut details = Vec::new();
+    if desktop_exe.is_some() || shell_dir_exists {
+        details.push("Desktop app");
+    } else if cli_path.is_some() {
+        details.push("CLI");
+    }
+    if config_exists {
+        details.push("studio.db");
+    }
+    if web_url.is_some() {
+        details.push("Running");
+    }
+
+    let mut configured_url = None;
+    let mut listed_models = Vec::new();
+    let mut detected_provider_type: Option<String> = None;
+    let mut warning = None;
+    let mut status = if detected {
+        EditorSyncStatus::NotConfigured
+    } else {
+        EditorSyncStatus::NotDetected
+    };
+
+    if config_exists {
+        match inspect_unsloth_db(&db_path, v1_url) {
+            Ok(Some(info)) => {
+                configured_url = Some(info.base_url.clone());
+                listed_models = info.models.clone();
+                detected_provider_type = Some(info.provider_type.clone());
+                let (missing, stale) = compute_model_diff(models, &listed_models);
+                status = if info.is_enabled
+                    && urls_match(Some(&info.base_url), v1_url)
+                    && missing.is_empty()
+                    && stale.is_empty()
+                {
+                    EditorSyncStatus::Synced
+                } else {
+                    EditorSyncStatus::OutOfSync
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warning = Some(e);
+            }
+        }
+    }
+
+    if let Some(ref pt) = detected_provider_type {
+        details.push(match pt.as_str() {
+            "llama_cpp" => "type:llama_cpp",
+            "custom" => "type:custom",
+            "vllm" => "type:vllm",
+            _ => "provider configured",
+        });
+    }
+
+    let (missing_models, stale_models) =
+        if matches!(status, EditorSyncStatus::NotConfigured | EditorSyncStatus::NotDetected) {
+            (models.iter().map(|m| m.id.clone()).collect(), Vec::new())
+        } else {
+            compute_model_diff(models, &listed_models)
+        };
+
+    DetectedEditor {
+        kind: EditorKind::UnslothStudio,
+        detected,
+        detection_details: if details.is_empty() {
+            "Not installed".into()
+        } else {
+            details.join(" + ")
+        },
+        config_path: db_path,
+        config_exists,
+        status,
+        configured_url,
+        configured_default_model: None,
+        listed_models,
+        dynamic_model_discovery: false,
+        missing_models,
+        stale_models,
+        extension_installed: None,
+        vsix_available: None,
+        cli_path,
+        web_url,
+        vscodium_exts: VscodiumExtensions::default(),
+        note: Some(
+            "Registers 'Basalt (Local)' in studio.db (llama_cpp OpenAI /v1 + /props + chat_template_kwargs) with WAL-safe backup. In Unsloth Desktop, reload (Ctrl+R) and click the Cloud ('Connected models') icon in the model picker."
+                .into(),
+        ),
         warning,
     }
 }
@@ -813,6 +984,7 @@ fn detect_hermes(
         extension_installed: None,
         vsix_available: None,
         cli_path,
+        web_url: None,
         vscodium_exts: VscodiumExtensions::default(),
         note: Some("Surgically updates providers.basalt (with x-session-id affinity) while preserving all YAML comments.".into()),
         warning: None,
@@ -890,6 +1062,7 @@ fn detect_continue(home: &Path, v1_url: &str, models: &[BasaltModelInfo]) -> Det
         extension_installed: None,
         vsix_available: None,
         cli_path: None,
+        web_url: None,
         vscodium_exts: VscodiumExtensions::default(),
         note: Some("Syncs Basalt OpenAI-compatible entries in models[] while keeping non-Basalt models and autocomplete intact.".into()),
         warning: None,
@@ -972,6 +1145,7 @@ fn detect_claude_code(home: &Path, base_url: &str, models: &[BasaltModelInfo]) -
         extension_installed: None,
         vsix_available: None,
         cli_path,
+        web_url: None,
         vscodium_exts: VscodiumExtensions::default(),
         note: Some("Basalt natively serves Anthropic /v1/messages + count_tokens + session caching.".into()),
         warning: Some("Configuring Claude Code sets ANTHROPIC_BASE_URL to local Basalt (use 'Remove Basalt' anytime to switch back to Anthropic cloud).".into()),
@@ -1037,6 +1211,7 @@ fn detect_codex(home: &Path, v1_url: &str, models: &[BasaltModelInfo]) -> Detect
         extension_installed: None,
         vsix_available: None,
         cli_path,
+        web_url: None,
         vscodium_exts: VscodiumExtensions::default(),
         note: Some("Registers [model_providers.basalt] using Basalt's native OpenAI Responses API (/v1/responses).".into()),
         warning: None,

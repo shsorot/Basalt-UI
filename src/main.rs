@@ -27,8 +27,8 @@ use convert::{
     DetectedArch, SourceInspection,
 };
 use editors::{
-    detect_editors, extract_basalt_models, BasaltModelInfo, ConfigureOptions, DetectedEditor,
-    EditorSyncStatus,
+    detect_editors, extract_basalt_models, resolve_unsloth_exports_dir, BasaltModelInfo,
+    ConfigureOptions, DetectedEditor, EditorSyncStatus,
 };
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use hf::{list_local_basalt_files, HfManager};
@@ -146,6 +146,7 @@ pub(crate) struct BasaltUiApp {
     pub(crate) converter: ConvertManager,
     pub(crate) conv_req: ConvertRequest,
     pub(crate) conv_insp: SourceInspection,
+    pub(crate) unsloth_exports_dir: Option<PathBuf>,
 }
 
 impl BasaltUiApp {
@@ -236,6 +237,7 @@ impl BasaltUiApp {
             converter: ConvertManager::default(),
             conv_req: ConvertRequest::default(),
             conv_insp: SourceInspection::default(),
+            unsloth_exports_dir: resolve_unsloth_exports_dir(),
         }
     }
 
@@ -319,6 +321,7 @@ impl BasaltUiApp {
         let root = self.root_path();
         self.local_models = list_local_basalt_files(&root.join("models"));
         self.backups = list_backups(&root);
+        self.unsloth_exports_dir = resolve_unsloth_exports_dir();
         self.last_local_scan = Instant::now();
     }
 

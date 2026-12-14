@@ -184,6 +184,33 @@ impl BasaltUiApp {
                                 self.inspect_convert_source();
                             }
                         }
+                        if let Some(unsloth_dir) = self.unsloth_exports_dir.clone() {
+                            if ui
+                                .small_button(RichText::new("Unsloth Exports...").color(GLASS))
+                                .on_hover_text(format!(
+                                    "Pick a merged SafeTensors checkpoint or GGUF exported from Unsloth Studio ({})",
+                                    unsloth_dir.display()
+                                ))
+                                .clicked()
+                            {
+                                let picked = if is_gguf {
+                                    rfd::FileDialog::new()
+                                        .set_directory(&unsloth_dir)
+                                        .add_filter("GGUF Model", &["gguf"])
+                                        .pick_file()
+                                } else {
+                                    rfd::FileDialog::new()
+                                        .set_directory(&unsloth_dir)
+                                        .pick_folder()
+                                };
+                                if let Some(p) = picked {
+                                    self.conv_req.source_path = p.display().to_string();
+                                    self.conv_req.out_path.clear();
+                                    self.conv_req.model_name.clear();
+                                    self.inspect_convert_source();
+                                }
+                            }
+                        }
                         if ui.small_button("Inspect").clicked() {
                             self.inspect_convert_source();
                         }

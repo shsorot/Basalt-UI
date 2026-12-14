@@ -3,6 +3,7 @@ use super::patch::{
     jsonc_remove_path, jsonc_upsert_path, parse_jsonc, patch_codex_toml, patch_hermes_yaml,
     remove_codex_basalt_toml, remove_hermes_basalt_yaml,
 };
+use super::unsloth::{remove_unsloth_basalt_provider, upsert_unsloth_basalt_provider};
 #[cfg(test)]
 use super::patch::{inspect_codex_toml, inspect_hermes_yaml};
 #[cfg(test)]
@@ -270,12 +271,19 @@ pub fn configure_editor(
         return Ok(format!("VSCodium configured: {}.", steps.join(" + ")));
     }
 
+    if editor.kind == EditorKind::UnslothStudio {
+        return upsert_unsloth_basalt_provider(basalt_root, &editor.config_path, opts);
+    }
+
     ensure_parent_dir(&editor.config_path)?;
     let _bak = backup_editor_config(basalt_root, editor.kind, &editor.config_path)?;
     let existing = fs::read_to_string(&editor.config_path).unwrap_or_default();
 
     match editor.kind {
-        EditorKind::OpenCode | EditorKind::ContinueExt | EditorKind::VsCodium => unreachable!(),
+        EditorKind::OpenCode
+        | EditorKind::ContinueExt
+        | EditorKind::VsCodium
+        | EditorKind::UnslothStudio => unreachable!(),
 
         EditorKind::Zed => {
             let parsed_existing = parse_jsonc(&existing).ok();
@@ -418,6 +426,9 @@ pub fn remove_basalt_from_editor(
     editor: &DetectedEditor,
     base_url: &str,
 ) -> Result<String, String> {
+    if editor.kind == EditorKind::UnslothStudio {
+        return remove_unsloth_basalt_provider(basalt_root, &editor.config_path, base_url);
+    }
     if !editor.config_path.exists() {
         return Ok("Config file does not exist.".into());
     }
@@ -426,6 +437,7 @@ pub fn remove_basalt_from_editor(
     let v1_url = openai_v1_url(base_url);
 
     match editor.kind {
+        EditorKind::UnslothStudio => unreachable!(),
         EditorKind::OpenCode => {
             let (updated, removed) = jsonc_remove_path(&existing, &["providers", "basalt"])?;
             if removed {
@@ -810,6 +822,7 @@ mod tests {
             extension_installed: None,
             vsix_available: None,
             cli_path: None,
+            web_url: None,
             vscodium_exts: VscodiumExtensions::default(),
             note: None,
             warning: None,

@@ -318,6 +318,16 @@ impl BasaltUiApp {
                                     }
                                 }
 
+                                if let Some(ref web) = ed.web_url {
+                                    if ui
+                                        .small_button(RichText::new("Open Studio UI ↗").color(GLASS))
+                                        .on_hover_text(format!("Open {web} in your browser"))
+                                        .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(web.clone()));
+                                    }
+                                }
+
                                 if ed.kind == EditorKind::OpenCode
                                     && ed.cli_path.is_some()
                                     && matches!(ed.status, EditorSyncStatus::Synced | EditorSyncStatus::OutOfSync)
