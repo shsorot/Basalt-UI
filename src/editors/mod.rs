@@ -1,5 +1,6 @@
 mod detect;
 mod patch;
+mod unsloth;
 mod write;
 
 pub use detect::detect_editors;
@@ -8,6 +9,7 @@ pub use patch::{
     jsonc_remove_path, jsonc_upsert_path, parse_jsonc, patch_codex_toml, patch_hermes_yaml,
     remove_codex_basalt_toml, remove_hermes_basalt_yaml, strip_jsonc,
 };
+pub use unsloth::resolve_unsloth_exports_dir;
 pub use write::{
     configure_editor, install_openvsx_extension, install_vscode_extension, reload_opencode,
     remove_basalt_from_editor, reveal_in_explorer,
@@ -241,6 +243,7 @@ pub enum EditorKind {
     Zed,
     VsCode,
     VsCodium,
+    UnslothStudio,
     VsCodeInsiders,
     HermesAgent,
     ContinueExt,
@@ -256,6 +259,7 @@ impl EditorKind {
         EditorKind::Zed,
         EditorKind::VsCode,
         EditorKind::VsCodium,
+        EditorKind::UnslothStudio,
         EditorKind::HermesAgent,
         EditorKind::ContinueExt,
         EditorKind::ClaudeCode,
@@ -271,6 +275,7 @@ impl EditorKind {
             EditorKind::Zed => "Zed",
             EditorKind::VsCode => "VS Code (Copilot Chat)",
             EditorKind::VsCodium => "VSCodium",
+            EditorKind::UnslothStudio => "Unsloth Studio / Desktop",
             EditorKind::VsCodeInsiders => "VS Code Insiders",
             EditorKind::HermesAgent => "Hermes Agent",
             EditorKind::ContinueExt => "Continue Extension",
@@ -290,6 +295,7 @@ impl EditorKind {
             | EditorKind::VsCodeInsiders
             | EditorKind::Cursor
             | EditorKind::Windsurf => "IDE / Editor",
+            EditorKind::UnslothStudio => "Local AI Studio",
             EditorKind::ContinueExt => "IDE Extension",
             EditorKind::ClaudeCode | EditorKind::CodexCli => "CLI Agent",
         }
@@ -301,6 +307,7 @@ impl EditorKind {
             EditorKind::Zed => "zed",
             EditorKind::VsCode => "vscode",
             EditorKind::VsCodium => "vscodium",
+            EditorKind::UnslothStudio => "unsloth-studio",
             EditorKind::VsCodeInsiders => "vscode-insiders",
             EditorKind::HermesAgent => "hermes",
             EditorKind::ContinueExt => "continue",
@@ -320,6 +327,7 @@ impl EditorKind {
             | EditorKind::Cursor
             | EditorKind::Windsurf => "Basalt Provider Ext",
             EditorKind::VsCodium => "Open VSX Chat (OpenCode / Continue)",
+            EditorKind::UnslothStudio => "llama.cpp / OpenAI /v1 (SQLite)",
             EditorKind::ClaudeCode => "Anthropic /v1/messages",
             EditorKind::CodexCli => "OpenAI Responses /v1",
         }
@@ -360,6 +368,7 @@ pub struct DetectedEditor {
     pub extension_installed: Option<String>,
     pub vsix_available: Option<PathBuf>,
     pub cli_path: Option<PathBuf>,
+    pub web_url: Option<String>,
     pub vscodium_exts: VscodiumExtensions,
     pub note: Option<String>,
     pub warning: Option<String>,
