@@ -378,12 +378,6 @@ pub fn upsert_unsloth_basalt_provider(
     let v1_url = openai_v1_url(&opts.base_url);
     let model_ids: Vec<String> = opts.models.iter().map(|m| m.id.clone()).collect();
     let models_json = serde_json::to_string(&model_ids).map_err(|e| e.to_string())?;
-    let max_out = opts
-        .models
-        .iter()
-        .map(|m| m.max_output)
-        .max()
-        .unwrap_or(32_768) as i64;
     let now = Utc::now().to_rfc3339();
 
     let tx = conn
@@ -410,6 +404,8 @@ pub fn upsert_unsloth_basalt_provider(
         found
     };
 
+    // Leave max_output_tokens NULL so Unsloth reads each model's full served context_length
+    // from Basalt /v1/models (e.g. 1M for Qwen4) and enables the uncapped "Max" slider position.
     if let Some(id) = existing_id {
         tx.execute(
             "UPDATE llm_providers
@@ -421,12 +417,12 @@ pub fn upsert_unsloth_basalt_provider(
                  available_models_json = ?4,
                  manual_models_json = '[]',
                  api_type = 'chat_completions',
-                 max_output_tokens = ?5,
+                 max_output_tokens = NULL,
                  reasoning_config_json = NULL,
                  request_usage = 1,
-                 updated_at = ?6
-             WHERE id = ?7",
-            params!["llama_cpp", BASALT_DISPLAY_NAME, v1_url, models_json, max_out, now, id],
+                 updated_at = ?5
+             WHERE id = ?6",
+            params!["llama_cpp", BASALT_DISPLAY_NAME, v1_url, models_json, now, id],
         )
         .map_err(|e| format!("Failed updating Basalt provider in studio.db: {e}"))?;
     } else {
@@ -439,8 +435,8 @@ pub fn upsert_unsloth_basalt_provider(
              ) VALUES (
                  ?1, ?2, ?3, ?4, 1,
                  ?5, ?5, '[]',
-                 'chat_completions', ?6, NULL,
-                 NULL, 0, 1, ?7, ?7
+                 'chat_completions', NULL, NULL,
+                 NULL, 0, 1, ?6, ?6
              )",
             params![
                 BASALT_PROVIDER_ID,
@@ -448,7 +444,6 @@ pub fn upsert_unsloth_basalt_provider(
                 BASALT_DISPLAY_NAME,
                 v1_url,
                 models_json,
-                max_out,
                 now
             ],
         )
@@ -624,12 +619,20 @@ mod tests {
             .expect("updated row present");
         assert_eq!(info2.models, vec!["Qwen4-35B-A3B-Heretic"]);
 
-        // Verify unrelated OpenAI provider row remained completely untouched
+        // Verify unrelated OpenAI provider row remained completely untouched and Basalt max_output_tokens is NULL
         let conn = Connection::open(&db_path).unwrap();
         let total_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM llm_providers", [], |r| r.get(0))
             .unwrap();
         assert_eq!(total_rows, 2);
+        let basalt_max_out: Option<i64> = conn
+            .query_row(
+                "SELECT max_output_tokens FROM llm_providers WHERE id = ?1",
+                params![BASALT_PROVIDER_ID],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(basalt_max_out, None);
         drop(conn);
 
         // Remove Basalt provider and confirm OpenAI stays
