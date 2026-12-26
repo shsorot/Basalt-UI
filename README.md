@@ -12,10 +12,28 @@ Ultra-lightweight native Rust desktop companion for [jesdga95/basalt](https://gi
 - **Startup Prerequisite Checker:** Verifies Source Build (`Git`, `CMake 3.24+`, `Ninja`, C++ compiler, `CUDA 13.x`) and Model Conversion (`Python 3.12+`, `.venv` + `requirements.txt`, `convert.py`) tools at launch, with visible-console installers using `winget` (Windows), native package managers (Linux), and `brew` (macOS).
 - **Programmatic Dynamic Settings Studio & Control Vectors:** Auto-discovers all Basalt engine, model, and server settings from `serve/config.py`, `basalt --list-flags` / `--help`, and `docs/configuration/index.md` with live validation, first-class Control Vector (`cvec`) controls, 2-way Raw JSON editing, timestamped backups, and 1-click restore.
 
-## Download (Windows x64)
-Download the latest standalone `basalt-ui-v1.2.0-windows-x64.zip` (or `basalt-ui.exe`) from [GitHub Releases](https://github.com/shsorot/Basalt-UI/releases).
+## Managing local packs
 
-> **Platform roadmap:** Windows x64 is supported in `v1.2.0`. Windows ARM64, Linux, and macOS builds are planned for upcoming releases.
+In **Models · HF**, **IN CONFIG** means the file is registered, not that it will load. Hover over **Pack error** or click it for the reason. For example, a Mistral 5 pack missing `mistral5.attention.head_count` needs a [stock-compatible pack](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt), not a change to KV or context size. The metadata check does not run inference.
+
+**Unload** frees VRAM.
+
+## Model-specific options
+
+Settings → **Model Overrides** and the **Install / Edit** form show only the options the selected model takes. The list comes from the engine build's `--list-flags` and Basalt's `data/flags.toml`. Turn on **Options for other models** to see the rest. In the install form, **More options** lists every option that is not on the form, with search.
+
+A check line under each model shows its architecture, the KV formats the engine supports, and whether the configured context fits. The UI asks the installed engine (`basalt --gpu-plan`) about each model. It reads the pack header without loading weights and takes about 2 s. Rows are marked when the engine refuses an option the model sets, or when the model does not use it. Options from the shared `[engine]` section are passed only to models that take them, so they are not reported as errors. While a server holds VRAM, the fit check sees less free memory than a cold start would.
+
+**Uninstall** permanently deletes the selected local `.basalt` file. Stop Basalt, finish downloads/conversions and save or reload pending settings, then use **Uninstall** on the local model row. Review the file path, size and aliases before confirming.
+
+- Matching model entries are removed from `basalt_config.json` after a config-only backup in `<Basalt>\backups\`. If deletion fails, the UI attempts to restore the original config.
+- Unregistered downloads can be removed without changing the config. The last configured model, linked files and individual parts of split packs are protected.
+- Caches, profiles and editor configurations are left alone. Use **Editors** to sync clients separately.
+
+## Download (Windows x64)
+Download the latest standalone `basalt-ui-v1.3.0-windows-x64.zip` (or `basalt-ui.exe`) from [GitHub Releases](https://github.com/shsorot/Basalt-UI/releases).
+
+> **Platform roadmap:** Windows x64 is supported in `v1.3.0`. Windows ARM64, Linux, and macOS builds are planned for upcoming releases.
 
 ## Build from Source (Windows x64)
 ```powershell

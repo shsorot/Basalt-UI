@@ -1,11 +1,12 @@
 use crate::config_mgr::{
     create_backup, load_basalt_config_raw, restore_backup, save_basalt_config_raw, save_prefs,
 };
+use crate::model_probe::{engine_args, PackReport};
 use crate::schema::{
     self, validate_config_with_basalt, DiscoveredSchema, SettingKind, SettingSpec,
 };
 use crate::theme::{
-    accent_button, ACCENT, ACCENT_LINE, BASALT_900, ERR, FG, FG_2, FG_3, LINE_SOFT, OK, WARN,
+    accent_button, ACCENT, ACCENT_LINE, BASALT_900, ERR, FG, FG_2, FG_3, GLASS, LINE_SOFT, OK, WARN,
 };
 use crate::{parse_port, BasaltUiApp, SettingsSubTab};
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
@@ -241,6 +242,10 @@ impl BasaltUiApp {
 
                 ui.checkbox(&mut self.settings_modified_only, "Active / set only");
                 ui.checkbox(&mut self.settings_show_advanced, "Show advanced & diag");
+                if target == DynamicTarget::ModelOverride {
+                    ui.checkbox(&mut self.settings_show_other_models, "Options for other models")
+                        .on_hover_text("Also list flags that Basalt's flag table (data/flags.toml) reserves for other architectures.");
+                }
             });
         });
 
@@ -285,6 +290,25 @@ impl BasaltUiApp {
         let cat_filter = self.settings_category.clone();
         let mod_only = self.settings_modified_only;
         let show_adv = self.settings_show_advanced;
+        let show_other = self.settings_show_other_models || !schema.has_flag_table;
+
+        // Per-model view: which architecture the pack is and what the installed engine says about this entry
+        let mut model_arch: Option<String> = None;
+        let mut report: Option<PackReport> = None;
+        if target == DynamicTarget::ModelOverride {
+            if let Some(rel) = current_map.get("model").and_then(Value::as_str).map(String::from) {
+                model_arch = self.pack_arch(&rel);
+                let args = engine_args(schema, &shared_engine_map, &current_map);
+                let (r, checking) = self.probe_mgr.request(ui.ctx(), &self.root_path(), &rel, &args);
+                if model_arch.is_none() {
+                    model_arch = r.as_ref().map(|r| r.arch.clone()).filter(|a| !a.is_empty());
+                }
+                render_model_check(ui, model_arch.as_deref(), r.as_ref(), checking, self.server_up());
+                report = r;
+                ui.add_space(4.0);
+            }
+        }
+        let arch_filter = if show_other { None } else { model_arch.clone() };
 
         // Collect visible specs + any custom/unknown keys already present in JSON so nothing is ever hidden
         let mut visible: Vec<SettingSpec> = schema
@@ -302,6 +326,11 @@ impl BasaltUiApp {
                 }
                 if s.advanced && !show_adv && !is_set {
                     return false;
+                }
+                if let Some(a) = &arch_filter {
+                    if !is_set && !s.applies_to_arch(a) {
+                        return false;
+                    }
                 }
                 if cat_filter != "All" && s.category != cat_filter {
                     return false;
@@ -326,27 +355,27 @@ impl BasaltUiApp {
                 if !needle.is_empty() && !k.to_ascii_lowercase().contains(&needle) {
                     continue;
                 }
-                let inferred_kind = match v {
-                    Value::Bool(_) => SettingKind::Bool,
-                    Value::Number(n) if n.is_i64() || n.is_u64() => SettingKind::Int,
-                    Value::Number(_) => SettingKind::Float,
-                    Value::Array(_) => SettingKind::StringList,
-                    _ => SettingKind::String,
-                };
+                let inferred_kind = kind_of_value(v);
                 visible.push(SettingSpec {
-                    key: k.clone(),
-                    scope: match target {
-                        DynamicTarget::Server => schema::SettingScope::Server,
-                        DynamicTarget::EngineShared => schema::SettingScope::Engine,
-                        DynamicTarget::ModelOverride => schema::SettingScope::ModelOrEngine,
-                    },
-                    kind: inferred_kind,
-                    choices: Vec::new(),
-                    default_hint: String::new(),
-                    category: "Custom / Fork Keys".into(),
                     help: "Present in basalt_config.json (not listed by current binary schema).".into(),
-                    advanced: false,
+                    ..SettingSpec::new(
+                        k.clone(),
+                        match target {
+                            DynamicTarget::Server => schema::SettingScope::Server,
+                            DynamicTarget::EngineShared => schema::SettingScope::Engine,
+                            DynamicTarget::ModelOverride => schema::SettingScope::ModelOrEngine,
+                        },
+                        inferred_kind,
+                        "Custom / Fork Keys",
+                    )
                 });
+            }
+        }
+        if let Some(r) = report.as_ref().filter(|r| !r.kv_supported.is_empty()) {
+            if let Some(kv) = visible.iter_mut().find(|s| s.key == "kv") {
+                kv.kind = SettingKind::Enum;
+                kv.choices = r.kv_supported.clone();
+                kv.default_hint = r.kv_default.clone();
             }
         }
 
@@ -392,6 +421,7 @@ impl BasaltUiApp {
                         cur_val,
                         inherited_val,
                         target,
+                        row_note(spec, cur_val.is_some(), model_arch.as_deref(), report.as_ref()),
                         &mut pending_set,
                         &mut pending_unset,
                     );
@@ -569,10 +599,91 @@ impl BasaltUiApp {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DynamicTarget {
+pub(crate) enum DynamicTarget {
     EngineShared,
     ModelOverride,
     Server,
+}
+
+/// Editor kind for a config value whose key the schema does not know.
+pub(crate) fn kind_of_value(v: &Value) -> SettingKind {
+    match v {
+        Value::Bool(_) => SettingKind::Bool,
+        Value::Number(n) if n.is_i64() || n.is_u64() => SettingKind::Int,
+        Value::Number(_) => SettingKind::Float,
+        Value::Array(_) => SettingKind::StringList,
+        _ => SettingKind::String,
+    }
+}
+
+/// Badge beside a per-model row: the engine refused it, the flag table says this model ignores it,
+/// or (when listing other models' options) which models take it.
+pub(crate) fn row_note(spec: &SettingSpec, is_set: bool, arch: Option<&str>, report: Option<&PackReport>) -> Option<(String, Color32)> {
+    if let Some(reason) = report.and_then(|r| r.rejected.get(&spec.key)) {
+        return Some((format!("engine refuses: {reason}"), ERR));
+    }
+    let a = arch?;
+    if spec.applies_to_arch(a) {
+        return None;
+    }
+    if is_set {
+        Some((format!("not used by {a}: remove"), WARN))
+    } else {
+        Some((spec.models_note(), FG_3))
+    }
+}
+
+/// One line under the model picker: architecture, KV formats, and whether the planner thinks it starts.
+pub(crate) fn render_model_check(ui: &mut egui::Ui, arch: Option<&str>, report: Option<&PackReport>, checking: bool, server_up: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("Architecture: {}", arch.unwrap_or("unknown"))).monospace().size(11.0).color(GLASS));
+        if let Some(r) = report {
+            if !r.kv_supported.is_empty() {
+                let exp = if r.kv_experimental.is_empty() {
+                    String::new()
+                } else {
+                    format!(", experimental {}", r.kv_experimental.join(", "))
+                };
+                ui.label(
+                    RichText::new(format!("· KV {} (default {}{exp})", r.kv_supported.join(", "), r.kv_default))
+                        .monospace()
+                        .size(11.0)
+                        .color(FG_2),
+                );
+            }
+            if !r.error.is_empty() {
+                ui.label(RichText::new(format!("· Engine check failed: {}", r.error)).size(11.0).color(ERR));
+            } else if r.verdict == "no" {
+                let tip = if server_up {
+                    "From basalt --gpu-plan with this entry's engine flags. It measures VRAM that is free now, and a running server holds some of it."
+                } else {
+                    "From basalt --gpu-plan with this entry's engine flags."
+                };
+                ui.label(RichText::new(format!("· Will not start: {}", r.why)).size(11.0).color(ERR)).on_hover_text(tip);
+            } else if !r.verdict.is_empty() {
+                let what = match r.verdict.as_str() {
+                    "ram" => "fits (experts partly in RAM)".to_string(),
+                    v => format!("fits ({v})"),
+                };
+                ui.label(RichText::new(format!("· {what}")).size(11.0).color(OK))
+                    .on_hover_text("From basalt --gpu-plan with this entry's engine flags, measured against VRAM free now.");
+            }
+            if !r.rejected.is_empty() {
+                ui.label(
+                    RichText::new(format!("· {} option(s) refused by this engine build", r.rejected.len()))
+                        .size(11.0)
+                        .color(ERR),
+                );
+            }
+            if !r.warning.is_empty() {
+                ui.label(RichText::new(format!("· {}", r.warning)).size(11.0).color(WARN));
+            }
+        }
+        if checking {
+            ui.spinner();
+            ui.label(RichText::new("checking with engine…").size(10.5).color(FG_3));
+        }
+    });
 }
 
 fn format_json_compact(v: &Value) -> String {
@@ -620,21 +731,29 @@ fn default_seed_value(spec: &SettingSpec, inherited: Option<&Value>) -> Value {
     }
 }
 
-fn render_dynamic_setting_row(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_dynamic_setting_row(
     ui: &mut egui::Ui,
     spec: &SettingSpec,
     cur_val: Option<&Value>,
     inherited_val: Option<&Value>,
     target: DynamicTarget,
+    note: Option<(String, Color32)>,
     pending_set: &mut Vec<(String, Value)>,
     pending_unset: &mut Vec<String>,
 ) {
     let is_set = cur_val.is_some();
-    let tooltip = if spec.default_hint.is_empty() {
-        format!("[{}] {}", spec.scope.badge(), spec.help)
-    } else {
-        format!("[{}] {}\nDefault: {}", spec.scope.badge(), spec.help, spec.default_hint)
-    };
+    let mut tooltip = format!("[{}] {}", spec.scope.badge(), spec.help);
+    if !spec.default_hint.is_empty() {
+        tooltip.push_str(&format!("\nDefault: {}", spec.default_hint));
+    }
+    let models = spec.models_note();
+    if !models.is_empty() {
+        tooltip.push_str(&format!("\nModels: {models}"));
+    }
+    if !spec.doc.is_empty() {
+        tooltip.push_str(&format!("\n\n{}", spec.doc));
+    }
 
     ui.horizontal(|ui| {
         // Left label column (fixed width for clean alignment)
@@ -651,6 +770,9 @@ fn render_dynamic_setting_row(
         );
         if !spec.help.is_empty() || !spec.default_hint.is_empty() {
             lbl_resp.on_hover_text(&tooltip);
+        }
+        if let Some((text, col)) = &note {
+            ui.label(RichText::new(text).monospace().size(10.0).color(*col)).on_hover_text(text);
         }
 
         // Inheritance / override status badge
@@ -809,8 +931,8 @@ fn render_dynamic_setting_row(
         } else {
             // Unset row: show concise default hint + quick Set/Override button
             if inherited_val.is_none() && !spec.default_hint.is_empty() {
-                let short_def = if spec.default_hint.len() > 38 {
-                    format!("{}...", &spec.default_hint[..38])
+                let short_def = if spec.default_hint.chars().count() > 38 {
+                    format!("{}...", spec.default_hint.chars().take(38).collect::<String>())
                 } else {
                     spec.default_hint.clone()
                 };

@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+use crate::config_mgr::{inspect_basalt_pack, BasaltPackMeta};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -11,7 +12,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub fn hf_repo_url(repo_id: &str) -> String {
     format!("https://huggingface.co/{}", repo_id.trim().trim_start_matches('/'))
@@ -257,6 +258,8 @@ impl HfManager {
     pub fn inspect_repo(&self, repo_id: String, hf_token: Option<String>) {
         let seq = self.inspect_seq.fetch_add(1, Ordering::SeqCst) + 1;
         *self.selected_repo.lock().unwrap() = Some(repo_id.clone());
+        self.repo_files.lock().unwrap().clear();
+        *self.search_error.lock().unwrap() = None;
 
         if let Some((cached_files, cached_card)) = self.repo_cache.lock().unwrap().get(&repo_id).cloned() {
             *self.repo_files.lock().unwrap() = cached_files;
@@ -335,11 +338,13 @@ impl HfManager {
                         readme_loading: readme_file.is_some(),
                     };
 
-                    if inspect_seq.load(Ordering::SeqCst) == seq {
-                        *err_arc.lock().unwrap() = None;
-                        *files_arc.lock().unwrap() = basalt_files.clone();
-                        *card_arc.lock().unwrap() = Some(card.clone());
-                        inspecting.store(false, Ordering::SeqCst);
+                    {
+                        let mut files = files_arc.lock().unwrap();
+                        if inspect_seq.load(Ordering::SeqCst) == seq {
+                            *files = basalt_files.clone();
+                            *card_arc.lock().unwrap() = Some(card.clone());
+                            inspecting.store(false, Ordering::SeqCst);
+                        }
                     }
 
                     // Fetch README.md in the same background worker (non-blocking for pack files)
@@ -374,14 +379,16 @@ impl HfManager {
                         .lock()
                         .unwrap()
                         .insert(repo_id.clone(), (basalt_files, card.clone()));
+                    let mut current = card_arc.lock().unwrap();
                     if inspect_seq.load(Ordering::SeqCst) == seq {
-                        *card_arc.lock().unwrap() = Some(card);
+                        *current = Some(card);
                     }
                 }
                 Err(e) => {
+                    let mut files = files_arc.lock().unwrap();
                     if inspect_seq.load(Ordering::SeqCst) == seq {
                         *err_arc.lock().unwrap() = Some(e.clone());
-                        files_arc.lock().unwrap().clear();
+                        files.clear();
                         *card_arc.lock().unwrap() = Some(HfModelCard {
                             repo_id: repo_id.clone(),
                             readme_error: Some(e),
@@ -427,7 +434,11 @@ impl HfManager {
             st.active = false;
             match outcome {
                 Ok(final_path) => {
-                    st.phase = "Complete & Verified".to_string();
+                    st.phase = if file.sha256.is_some() {
+                        "Downloaded (SHA-256 verified)"
+                    } else {
+                        "Downloaded (no SHA-256 provided)"
+                    }.into();
                     st.finished_path = Some(final_path);
                 }
                 Err(e) => {
@@ -570,20 +581,44 @@ fn download_file_worker(
     Ok(final_path)
 }
 
-pub fn list_local_basalt_files(models_dir: &Path) -> Vec<(String, u64)> {
+#[derive(Debug, Clone)]
+pub struct LocalPack {
+    pub name: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    modified: Option<SystemTime>,
+    pub meta: Result<BasaltPackMeta, String>,
+}
+
+pub fn list_local_basalt_files(models_dir: &Path, previous: &[LocalPack]) -> Result<Vec<LocalPack>, String> {
     let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(models_dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) == Some("basalt") {
-                let name = e.file_name().to_string_lossy().to_string();
-                let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
-                out.push((name, sz));
-            }
+    let entries = match fs::read_dir(models_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(format!("Cannot scan {}: {e}", models_dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Cannot list local models: {e}"))?;
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("basalt") {
+            continue;
         }
+        let info = entry.metadata().map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?;
+        if !info.is_file() {
+            continue;
+        }
+        let name = entry.file_name().into_string().map_err(|_| "Invalid local model filename.")?;
+        let size_bytes = info.len();
+        let modified = info.modified().ok();
+        // The Models tab refreshes every five seconds. Re-read only changed packs.
+        let cached = previous.iter().find(|old| {
+            old.path == path && old.size_bytes == size_bytes && modified.is_some() && old.modified == modified
+        });
+        let meta = cached.map(|old| old.meta.clone()).unwrap_or_else(|| inspect_basalt_pack(&path));
+        out.push(LocalPack { name, path, size_bytes, modified, meta });
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -17,6 +17,8 @@ where
 pub struct ModelStatusValue {
     #[serde(default, deserialize_with = "null_as_default")]
     pub value: String,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -315,6 +317,7 @@ pub struct TelemetryState {
     pub server_logs: VecDeque<ApiLogLine>,
     pub last_log_id: u64,
     pub action_message: Option<String>,
+    pub action_model: Option<String>,
     pub action_is_error: bool,
     pub action_updated_at: Option<Instant>,
     pub action_busy: bool,
@@ -331,6 +334,7 @@ impl Default for TelemetryState {
             server_logs: VecDeque::with_capacity(600),
             last_log_id: 0,
             action_message: None,
+            action_model: None,
             action_is_error: false,
             action_updated_at: None,
             action_busy: false,
@@ -377,6 +381,7 @@ pub fn spawn_poller(
                         st.status = None;
                         st.metrics = None;
                         st.slots.clear();
+                        drop(st);
                         thread::sleep(Duration::from_millis(1200));
                         continue;
                     }
@@ -397,6 +402,7 @@ pub fn spawn_poller(
                         st.online = true;
                         st.foreign_service = None;
                         st.status = parsed_status;
+                        drop(st);
                         thread::sleep(Duration::from_millis(1000));
                         continue;
                     }
@@ -519,6 +525,7 @@ pub fn post_control_async(
         st.action_busy = true;
         st.action_is_error = false;
         st.action_message = Some(format!("{label}..."));
+        st.action_model = body.get("model").and_then(serde_json::Value::as_str).map(String::from);
         st.action_updated_at = Some(Instant::now());
     }
     thread::spawn(move || {

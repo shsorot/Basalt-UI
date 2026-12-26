@@ -65,6 +65,45 @@ pub struct SettingSpec {
     pub category: String,
     pub help: String,
     pub advanced: bool,
+    /// Architectures that take the flag (`data/flags.toml` `models`); empty means every model.
+    pub models: Vec<String>,
+    /// Architectures that refuse the flag (`data/flags.toml` `except`).
+    pub except: Vec<String>,
+    /// Longer description from the flag table's `doc` row, shown in tooltips.
+    pub doc: String,
+}
+
+impl SettingSpec {
+    pub fn new(key: impl Into<String>, scope: SettingScope, kind: SettingKind, category: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            scope,
+            kind,
+            choices: Vec::new(),
+            default_hint: String::new(),
+            category: category.into(),
+            help: String::new(),
+            advanced: false,
+            models: Vec::new(),
+            except: Vec::new(),
+            doc: String::new(),
+        }
+    }
+
+    pub fn applies_to_arch(&self, arch: &str) -> bool {
+        !self.except.iter().any(|a| a == arch) && (self.models.is_empty() || self.models.iter().any(|a| a == arch))
+    }
+
+    /// "only qwen4exp, museglimmer" / "not glm5next" / "" for flags every model takes.
+    pub fn models_note(&self) -> String {
+        if !self.models.is_empty() {
+            format!("only {}", self.models.join(", "))
+        } else if !self.except.is_empty() {
+            format!("not {}", self.except.join(", "))
+        } else {
+            String::new()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -75,6 +114,151 @@ pub struct DiscoveredSchema {
     pub server_option_count: usize,
     pub settings: Vec<SettingSpec>,
     pub categories: Vec<String>,
+    /// Every flag the installed `basalt --list-flags` prints.
+    pub engine_flags: HashSet<String>,
+    /// Keys the server reads itself (`[server]` in `data/flags.toml`); it may translate their values.
+    pub server_keys: HashSet<String>,
+    /// Whether `data/flags.toml` was read, so per-model filtering is trustworthy.
+    pub has_flag_table: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FlagTableEntry {
+    pub models: Vec<String>,
+    pub except: Vec<String>,
+    pub switch: bool,
+    pub kind: String,
+    pub choices: Vec<String>,
+    pub default: String,
+    pub help: String,
+    pub doc_text: String,
+    pub doc_default: String,
+}
+
+fn toml_scalar(v: &toml::Value) -> String {
+    match v {
+        toml::Value::String(s) => s.clone(),
+        toml::Value::Integer(i) => i.to_string(),
+        toml::Value::Float(f) => f.to_string(),
+        toml::Value::Boolean(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn toml_strings(v: Option<&toml::Value>) -> Vec<String> {
+    v.and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+fn clean_table_text(s: &str) -> String {
+    s.replace('`', "").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Reads the `[engine]` and `[server]` sections of Basalt's `data/flags.toml`.
+/// Returns the merged entries and the set of keys the server section declares.
+pub fn parse_flag_table(src: &str) -> Result<(HashMap<String, FlagTableEntry>, HashSet<String>), String> {
+    let root: toml::Table = src.parse().map_err(|e| format!("data/flags.toml: {e}"))?;
+    let mut out: HashMap<String, FlagTableEntry> = HashMap::new();
+    let mut server_keys = HashSet::new();
+    for section in ["engine", "server"] {
+        let Some(tbl) = root.get(section).and_then(|v| v.as_table()) else { continue };
+        for (name, item) in tbl {
+            let Some(item) = item.as_table() else { continue };
+            if name.starts_with('-') {
+                continue;
+            }
+            if section == "server" {
+                server_keys.insert(name.clone());
+            }
+            let flag = item.get("flag").and_then(|v| v.as_table());
+            let doc = item.get("doc").and_then(|v| v.as_table());
+            let e = out.entry(name.clone()).or_default();
+            let is_new = e.kind.is_empty() && !e.switch && e.help.is_empty();
+            if let Some(f) = flag {
+                if e.models.is_empty() {
+                    e.models = toml_strings(f.get("models"));
+                }
+                if e.except.is_empty() {
+                    e.except = toml_strings(f.get("except"));
+                }
+                if is_new {
+                    e.switch = if section == "engine" {
+                        f.get("value").is_none()
+                    } else {
+                        matches!(f.get("action").and_then(|a| a.as_str()), Some("switch" | "on-off"))
+                    };
+                    e.kind = f.get("type").map(toml_scalar).unwrap_or_default();
+                    e.choices = toml_strings(f.get("choices"));
+                }
+                if e.default.is_empty() {
+                    e.default = f.get("default").map(toml_scalar).unwrap_or_default();
+                }
+            }
+            if e.help.is_empty() {
+                let raw = match item.get("help") {
+                    Some(toml::Value::String(s)) => s.clone(),
+                    Some(toml::Value::Array(a)) => a
+                        .iter()
+                        .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    _ => String::new(),
+                };
+                let mut h = clean_table_text(&raw);
+                if let Some(f) = flag {
+                    for k in ["default", "min", "max"] {
+                        if let Some(v) = f.get(k) {
+                            h = h.replace(&format!("{{{k}}}"), &toml_scalar(v));
+                        }
+                    }
+                }
+                e.help = h;
+            }
+            if let Some(d) = doc {
+                if e.doc_text.is_empty() {
+                    e.doc_text = d.get("text").and_then(|v| v.as_str()).map(clean_table_text).unwrap_or_default();
+                }
+                if e.doc_default.is_empty() {
+                    e.doc_default = d.get("default").and_then(|v| v.as_str()).map(clean_table_text).unwrap_or_default();
+                }
+            }
+        }
+    }
+    Ok((out, server_keys))
+}
+
+/// Fills model applicability, types, defaults and help from the flag table. The installed binary's
+/// `--list-flags` still decides which flags exist, so table rows for newer engines stay hidden.
+fn apply_flag_table(by_key: &mut BTreeMap<String, SettingSpec>, table: &HashMap<String, FlagTableEntry>) {
+    for (k, spec) in by_key.iter_mut() {
+        let Some(t) = table.get(k) else { continue };
+        spec.models = t.models.clone();
+        spec.except = t.except.clone();
+        if spec.scope == SettingScope::Engine {
+            if t.switch {
+                spec.kind = SettingKind::Bool;
+            } else if t.kind == "choice" && !t.choices.is_empty() {
+                spec.kind = SettingKind::Enum;
+                spec.choices = t.choices.iter().filter(|c| !c.is_empty()).cloned().collect();
+            } else if spec.kind == SettingKind::String {
+                match t.kind.as_str() {
+                    "int" | "i64" | "count" => spec.kind = SettingKind::Int,
+                    "f64" => spec.kind = SettingKind::Float,
+                    _ => {}
+                }
+            }
+        }
+        if spec.default_hint.is_empty() {
+            spec.default_hint = if t.doc_default.is_empty() { t.default.clone() } else { t.doc_default.clone() };
+        }
+        if spec.help.is_empty() {
+            spec.help = if t.help.is_empty() { t.doc_text.clone() } else { t.help.clone() };
+        }
+        if !t.doc_text.is_empty() && t.doc_text != spec.help {
+            spec.doc = t.doc_text.clone();
+        }
+    }
 }
 
 pub struct SchemaManager {
@@ -105,7 +289,7 @@ impl SchemaManager {
 }
 
 /// CLI-only / one-shot benchmark / diagnostic flags from `basalt.exe` that never belong in `basalt_config.json`.
-fn is_cli_only_engine_flag(key: &str) -> bool {
+pub(crate) fn is_cli_only_engine_flag(key: &str) -> bool {
     matches!(
         key,
         "model"
@@ -691,14 +875,11 @@ pub fn parse_engine_flags(
             default_hint = "add".into();
         }
         specs.push(SettingSpec {
-            key: key.clone(),
-            scope: SettingScope::Engine,
-            kind,
             choices: pf.choices,
             default_hint,
-            category,
             help,
             advanced: is_advanced_flag(&key),
+            ..SettingSpec::new(key.clone(), SettingScope::Engine, kind, category)
         });
     }
     (total_flags, specs)
@@ -761,14 +942,11 @@ pub fn discover_schema(root: &Path) -> DiscoveredSchema {
                 by_key.insert(
                     opt.key.clone(),
                     SettingSpec {
-                        key: opt.key,
-                        scope,
-                        kind,
                         choices: opt.choices,
                         default_hint: opt.default_hint,
-                        category,
                         help: opt.help,
                         advanced: adv,
+                        ..SettingSpec::new(opt.key, scope, kind, category)
                     },
                 );
             }
@@ -783,12 +961,30 @@ pub fn discover_schema(root: &Path) -> DiscoveredSchema {
         let help_out = run_capture_combined(root, &exe, &["--help"]).unwrap_or_default();
         let (total_flags, engine_specs) = parse_engine_flags(&list_out, &help_out, &value_forms);
         out.engine_flag_count = total_flags;
+        out.engine_flags = list_out
+            .split_whitespace()
+            .filter_map(|t| t.strip_prefix("--"))
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .collect();
         for spec in engine_specs {
             // Do not overwrite server/model options already discovered from serve/config.py
             by_key.entry(spec.key.clone()).or_insert(spec);
         }
     } else {
         errors.push(format!("Engine binary not found at {}", exe.display()));
+    }
+
+    // Pass B2: per-model applicability, types and help from Basalt's flag table
+    if let Ok(src) = fs::read_to_string(root.join("data").join("flags.toml")) {
+        match parse_flag_table(&src) {
+            Ok((table, server_keys)) => {
+                apply_flag_table(&mut by_key, &table);
+                out.server_keys = server_keys;
+                out.has_flag_table = true;
+            }
+            Err(e) => errors.push(e),
+        }
     }
 
     // Pass C: Enrich categories, defaults & tooltips from docs/configuration/index.md (optional)
@@ -891,6 +1087,48 @@ pub fn validate_config_with_basalt(root: &Path, raw_json: &str) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flag_table_sets_model_applicability_and_types() {
+        let src = r#"
+[engine]
+spec.flag = { value = "N", type = "int", default = 4, models = ["qwen4exp"] }
+spec.help = "draft tokens (default {default})"
+vision.flag = { except = ["mistral5"] }
+vision.help = [{ text = "load the `vision` tower" }]
+kv.flag = { value = "F", type = "choice", choices = ["fp16", "int8"] }
+kv.doc = { text = "KV storage", default = "fp16" }
+
+[server]
+fit-max-tokens.flag = { action = "on-off" }
+"#;
+        let (table, server_keys) = parse_flag_table(src).unwrap();
+        assert!(server_keys.contains("fit-max-tokens") && !server_keys.contains("spec"));
+        assert!(table["fit-max-tokens"].switch);
+
+        let mut by_key = BTreeMap::new();
+        for k in ["spec", "vision", "kv"] {
+            by_key.insert(k.to_string(), SettingSpec::new(k, SettingScope::Engine, SettingKind::String, "x"));
+        }
+        apply_flag_table(&mut by_key, &table);
+
+        let spec = &by_key["spec"];
+        assert_eq!(spec.kind, SettingKind::Int);
+        assert_eq!(spec.help, "draft tokens (default 4)");
+        assert!(spec.applies_to_arch("qwen4exp") && !spec.applies_to_arch("mistral5"));
+        assert_eq!(spec.models_note(), "only qwen4exp");
+
+        let vision = &by_key["vision"];
+        assert_eq!(vision.kind, SettingKind::Bool);
+        assert!(vision.applies_to_arch("qwen4exp") && !vision.applies_to_arch("mistral5"));
+        assert_eq!(vision.models_note(), "not mistral5");
+        assert!(!vision.help.contains('`'));
+
+        let kv = &by_key["kv"];
+        assert_eq!(kv.kind, SettingKind::Enum);
+        assert_eq!(kv.choices, ["fp16", "int8"]);
+        assert_eq!(kv.default_hint, "fp16");
+    }
 
     #[test]
     fn parses_multiline_kv_choices_and_types_from_help() {
