@@ -7,6 +7,7 @@ mod editors;
 mod hf;
 mod icon_art;
 mod markdown;
+mod model_probe;
 mod prereqs;
 mod process;
 mod schema;
@@ -20,7 +21,9 @@ mod ui_settings;
 
 use api::{post_control_async, spawn_poller, TelemetryState};
 use config_mgr::{
-    list_backups, load_basalt_config_raw, load_prefs, save_prefs, BackupEntry, UiPrefs,
+    arch_default_kv, inspect_basalt_pack, list_backups, load_basalt_config_raw, load_prefs,
+    model_entry_matches, read_compiled_basalt_models, read_source_builtin_models, save_prefs,
+    BackupEntry, BasaltPackMeta, UiPrefs, UninstallPlan,
 };
 use convert::{
     inspect_checkpoint_dir, inspect_gguf_file, ConvertManager, ConvertMode, ConvertRequest,
@@ -31,7 +34,7 @@ use editors::{
     ConfigureOptions, DetectedEditor, EditorSyncStatus,
 };
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
-use hf::{list_local_basalt_files, HfManager};
+use hf::{list_local_basalt_files, HfManager, LocalPack};
 use prereqs::PrereqManager;
 use process::ProcessManager;
 use schema::SchemaManager;
@@ -80,6 +83,9 @@ pub(crate) struct BasaltUiApp {
     pub(crate) proc_mgr: ProcessManager,
     pub(crate) hf: HfManager,
     pub(crate) schema_mgr: SchemaManager,
+    pub(crate) probe_mgr: model_probe::ProbeManager,
+    /// Architecture of each pack path (header read once per path).
+    pub(crate) pack_arch_cache: std::collections::HashMap<PathBuf, Option<String>>,
 
     pub(crate) active_tab: Tab,
     pub(crate) toast: Option<(String, Color32, Instant)>,
@@ -98,21 +104,31 @@ pub(crate) struct BasaltUiApp {
     pub(crate) hf_card_popout_open: bool,
     pub(crate) hf_card_show_raw: bool,
     pub(crate) hf_card_copied_code: Option<(usize, Instant)>,
-    pub(crate) local_models: Vec<(String, u64)>,
+    pub(crate) local_models: Vec<LocalPack>,
+    pub(crate) pending_uninstall: Option<UninstallPlan>,
+    pub(crate) compiled_models: Option<Vec<String>>,
+    pub(crate) source_builtin_models: Vec<String>,
     pub(crate) install_filename: String,
+    pub(crate) install_pack_meta: Option<BasaltPackMeta>,
     pub(crate) install_alias: String,
     pub(crate) install_max_ctx: u64,
     pub(crate) install_max_running: u64,
     pub(crate) install_kv: String,
     pub(crate) install_ple_io: String,
     pub(crate) install_ram_budget_gib: u64,
-
-    // Settings & Backups tab (dynamic programmatic schema + Raw JSON)
+    /// Options outside the dedicated install controls that the user set in "More options".
+    pub(crate) install_extra: serde_json::Map<String, Value>,
+    /// Keys the user removed in "More options"; they are deleted from the entry on save.
+    pub(crate) install_removed: std::collections::BTreeSet<String>,
+    pub(crate) install_more_open: bool,
+    pub(crate) install_more_search: String,
+    // Settings tab (dynamic programmatic schema + Raw JSON)
     pub(crate) settings_subtab: SettingsSubTab,
     pub(crate) settings_search: String,
     pub(crate) settings_category: String,
     pub(crate) settings_modified_only: bool,
     pub(crate) settings_show_advanced: bool,
+    pub(crate) settings_show_other_models: bool,
     pub(crate) selected_model_idx: usize,
     pub(crate) config_editor: String,
     pub(crate) config_value: Option<Value>,
@@ -153,39 +169,31 @@ impl BasaltUiApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_basalt_theme(&cc.egui_ctx);
 
-        let prefs = load_prefs();
+        let mut app = Self::with_prefs(load_prefs());
+        let root = app.root_path();
+        app.load_editor_text(load_basalt_config_raw(&root).unwrap_or_else(|e| format!("// {e}")));
+        app.refresh_local_files();
+        spawn_poller(app.base_url_shared.clone(), app.telemetry.clone(), app.proc_mgr.service_verified.clone());
+        app.proc_mgr.spawn_instance_scanner(app.port_shared.clone(), app.base_url_shared.clone());
+        app.proc_mgr.refresh_git_and_toolchain(root.clone(), false);
+        app.schema_mgr.refresh(root.clone());
+        app.prereqs.refresh(root);
+        app
+    }
+
+    fn with_prefs(prefs: UiPrefs) -> Self {
         let initial_port = parse_port(&prefs.server_url);
         let base_url_shared = Arc::new(Mutex::new(prefs.server_url.clone()));
-        let port_shared = Arc::new(Mutex::new(initial_port));
-        let telemetry = Arc::new(Mutex::new(TelemetryState::default()));
-        let proc_mgr = ProcessManager::default();
-        spawn_poller(base_url_shared.clone(), telemetry.clone(), proc_mgr.service_verified.clone());
-        proc_mgr.spawn_instance_scanner(port_shared.clone(), base_url_shared.clone());
-        let root = PathBuf::from(&prefs.basalt_root);
-        proc_mgr.refresh_git_and_toolchain(root.clone(), false);
-        let schema_mgr = SchemaManager::default();
-        schema_mgr.refresh(root.clone());
-        let prereqs = PrereqManager::default();
-        prereqs.refresh(root.clone());
-
-        let config_editor = load_basalt_config_raw(&root).unwrap_or_else(|e| format!("// {e}"));
-        let config_value = serde_json::from_str::<Value>(&config_editor).ok();
-        let backups = list_backups(&root);
-        let local_models = list_local_basalt_files(&root.join("models"));
-        let editor_models = extract_basalt_models(config_value.as_ref(), None);
-        let editor_known_model_ids: HashSet<String> = editor_models.iter().map(|m| m.id.clone()).collect();
-        let editor_selected_models = editor_known_model_ids.clone();
-        let editor_default_model = editor_models.first().map(|m| m.id.clone()).unwrap_or_default();
-        let detected_editors = detect_editors(&root, &prefs.server_url, &editor_models);
-
         Self {
             prefs,
             base_url_shared,
-            port_shared,
-            telemetry,
-            proc_mgr,
+            port_shared: Arc::new(Mutex::new(initial_port)),
+            telemetry: Arc::new(Mutex::new(TelemetryState::default())),
+            proc_mgr: ProcessManager::default(),
             hf: HfManager::default(),
-            schema_mgr,
+            schema_mgr: SchemaManager::default(),
+            probe_mgr: model_probe::ProbeManager::default(),
+            pack_arch_cache: std::collections::HashMap::new(),
             active_tab: Tab::Monitor,
             toast: None,
             status_copied_at: None,
@@ -199,45 +207,54 @@ impl BasaltUiApp {
             hf_card_popout_open: false,
             hf_card_show_raw: false,
             hf_card_copied_code: None,
-            local_models,
+            local_models: Vec::new(),
+            pending_uninstall: None,
+            compiled_models: None,
+            source_builtin_models: Vec::new(),
             install_filename: String::new(),
+            install_pack_meta: None,
             install_alias: String::new(),
             install_max_ctx: 262_144,
             install_max_running: 4,
             install_kv: "int8".to_string(),
             install_ple_io: "direct".to_string(),
             install_ram_budget_gib: 0,
+            install_extra: serde_json::Map::new(),
+            install_removed: std::collections::BTreeSet::new(),
+            install_more_open: false,
+            install_more_search: String::new(),
             settings_subtab: SettingsSubTab::EngineShared,
             settings_search: String::new(),
             settings_category: "All".to_string(),
             settings_modified_only: false,
             settings_show_advanced: false,
+            settings_show_other_models: false,
             selected_model_idx: 0,
-            config_editor,
-            config_value,
+            config_editor: String::new(),
+            config_value: None,
             config_dirty: false,
             backup_label: String::new(),
             backup_include_companions: true,
             restore_companions: false,
-            backups,
+            backups: Vec::new(),
             last_local_scan: Instant::now(),
             initial_hf_loaded: false,
             prev_build_running: false,
-            editor_models,
-            editor_known_model_ids,
-            editor_selected_models,
-            editor_default_model,
+            editor_models: Vec::new(),
+            editor_known_model_ids: HashSet::new(),
+            editor_selected_models: HashSet::new(),
+            editor_default_model: String::new(),
             editor_set_as_default: false,
             editor_show_undetected: false,
             editor_api_key: "basalt-local".to_string(),
-            detected_editors,
-            prereqs,
+            detected_editors: Vec::new(),
+            prereqs: PrereqManager::default(),
             prereq_banner_dismissed: false,
             prereq_panel_expanded: false,
             converter: ConvertManager::default(),
             conv_req: ConvertRequest::default(),
             conv_insp: SourceInspection::default(),
-            unsloth_exports_dir: resolve_unsloth_exports_dir(),
+            unsloth_exports_dir: None,
         }
     }
 
@@ -319,13 +336,27 @@ impl BasaltUiApp {
 
     pub(crate) fn refresh_local_files(&mut self) {
         let root = self.root_path();
-        self.local_models = list_local_basalt_files(&root.join("models"));
+        let models_dir = root.join("models");
+        self.pack_arch_cache.clear();
+        match list_local_basalt_files(&models_dir, &self.local_models) {
+            Ok(packs) => self.local_models = packs,
+            Err(e) => {
+                self.local_models.clear();
+                self.notify(e, ERR);
+            }
+        }
+        self.compiled_models = read_compiled_basalt_models(&root);
+        self.source_builtin_models = read_source_builtin_models(&root);
         self.backups = list_backups(&root);
         self.unsloth_exports_dir = resolve_unsloth_exports_dir();
         self.last_local_scan = Instant::now();
     }
 
     pub(crate) fn apply_new_basalt_root(&mut self, new_root: PathBuf) {
+        self.pending_uninstall = None;
+        self.install_filename.clear();
+        self.install_pack_meta = None;
+        self.pack_arch_cache.clear();
         self.prefs.basalt_root = new_root.display().to_string();
         save_prefs(&self.prefs);
         let raw = load_basalt_config_raw(&new_root).unwrap_or_else(|e| format!("// {e}"));
@@ -371,12 +402,85 @@ impl BasaltUiApp {
         }
     }
 
+    /// Architecture of the pack a config entry points at, read from its header once per path.
+    pub(crate) fn pack_arch(&mut self, model_rel: &str) -> Option<String> {
+        let p = self.root_path().join(model_rel);
+        self.pack_arch_cache
+            .entry(p.clone())
+            .or_insert_with(|| inspect_basalt_pack(&p).ok().map(|m| m.arch))
+            .clone()
+    }
+
+    pub(crate) fn server_up(&self) -> bool {
+        self.proc_mgr.managed_running.load(Ordering::SeqCst) || self.proc_mgr.attached_pid.load(Ordering::SeqCst) != 0
+    }
+
     pub(crate) fn prefill_install_form(&mut self, filename: &str, size_bytes: u64) {
+        let root = self.root_path();
+        let meta = match inspect_basalt_pack(&root.join("models").join(filename)) {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.install_filename.clear();
+                self.install_pack_meta = None;
+                self.notify(format!("{filename}: {e}"), ERR);
+                return;
+            }
+        };
         self.install_filename = filename.to_string();
+        self.install_extra.clear();
+        self.install_removed.clear();
+        self.install_more_search.clear();
         let stem = filename.strip_suffix(".basalt").unwrap_or(filename);
-        self.install_alias = stem.to_string();
+        self.install_pack_meta = Some(meta);
+        let arch = self.install_pack_meta.as_ref().map(|m| m.arch.as_str());
+
+        // If this model is already in basalt_config.json, prefill its current alias & settings
+        let existing = self
+            .config_value
+            .as_ref()
+            .and_then(|v| v.get("models"))
+            .and_then(|m| m.as_array())
+            .and_then(|arr| arr.iter().find(|entry| model_entry_matches(&root, entry, filename)));
+
+        self.install_alias = existing
+            .and_then(|e| e.get("alias").and_then(|v| v.as_str()))
+            .map(String::from)
+            .unwrap_or_else(|| stem.to_string());
+
         let gib = size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        if gib > 55.0 {
+        let default_kv = arch_default_kv(arch);
+        self.install_kv = existing
+            .and_then(|e| e.get("kv").and_then(|v| v.as_str()))
+            .map(String::from)
+            .unwrap_or_else(|| default_kv.to_string());
+
+        if let Some(ex) = existing {
+            self.install_max_ctx = ex
+                .get("max-context")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(262_144);
+            self.install_max_running = ex
+                .get("max-running")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4);
+            self.install_ple_io = ex
+                .get("ple-io")
+                .and_then(|v| v.as_str())
+                .unwrap_or("direct")
+                .to_string();
+            self.install_ram_budget_gib = ex
+                .get("resident-budget-gib")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            return;
+        }
+
+        if arch == Some("mistral5") {
+            self.install_max_ctx = 262_144;
+            self.install_max_running = 2;
+            self.install_ple_io = String::new();
+            self.install_ram_budget_gib = if gib > 45.0 { 38 } else { 0 };
+        } else if gib > 55.0 {
             // Large MoE (e.g., 125B Flash-Next): safe 256K + direct NVMe PLE + partial RAM budget
             self.install_max_ctx = 262_144;
             self.install_max_running = 2;
@@ -384,7 +488,7 @@ impl BasaltUiApp {
             self.install_ram_budget_gib = 28;
         } else if stem.to_ascii_lowercase().contains("qwen4-35b") {
             self.install_max_ctx = 1_048_576;
-            self.install_max_running = 8;
+            self.install_max_running = 3;
             self.install_ple_io = "ram".to_string();
             self.install_ram_budget_gib = 0;
         } else {
@@ -393,6 +497,18 @@ impl BasaltUiApp {
             self.install_ple_io = "direct".to_string();
             self.install_ram_budget_gib = 0;
         }
+    }
+
+    fn local_pack_error(&self, alias: &str) -> Option<&str> {
+        // An attached server can have a different root and different files for the same aliases.
+        if !self.proc_mgr.managed_running.load(Ordering::SeqCst) || self.config_dirty {
+            return None;
+        }
+        let entry = self.config_value.as_ref()?.get("models")?.as_array()?.iter()
+            .find(|m| m.get("alias").and_then(Value::as_str) == Some(alias))?;
+        let root = self.root_path();
+        let pack = self.local_models.iter().find(|p| model_entry_matches(&root, entry, &p.name))?;
+        pack.meta.as_ref().err().map(String::as_str)
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui, snap: &TelemetryState) {
@@ -421,22 +537,53 @@ impl BasaltUiApp {
                             .width(245.0)
                             .show_ui(ui, |ui| {
                                 for m in &models {
-                                    let is_loaded = m.status.value == "loaded";
+                                    let st_val = m.status.value.as_str();
+                                    let is_loaded = st_val == "loaded";
+                                    let is_failed = st_val == "failed";
+                                    let is_starting = st_val == "starting" || st_val == "loading";
+                                    let pack_error = self.local_pack_error(&m.id);
                                     let ctx_k = if m.meta.n_ctx >= 1_048_576 {
                                         format!("{}M", m.meta.n_ctx / 1_048_576)
-                                    } else {
+                                    } else if m.meta.n_ctx >= 1024 {
                                         format!("{}K", m.meta.n_ctx / 1024)
+                                    } else {
+                                        "?".into()
                                     };
-                                    let tag = if is_loaded { "loaded" } else { "load" };
+                                    let (tag, col) = if is_loaded {
+                                        ("loaded", OK)
+                                    } else if pack_error.is_some() {
+                                        ("pack error", ERR)
+                                    } else if is_failed {
+                                        ("failed", ERR)
+                                    } else if is_starting {
+                                        (st_val, WARN)
+                                    } else {
+                                        ("load", FG_2)
+                                    };
                                     let label = format!("{}  ({ctx_k} · {tag})", m.id);
-                                    if ui.selectable_label(is_loaded, RichText::new(label).monospace().color(if is_loaded { OK } else { FG_2 })).clicked() && !is_loaded {
-                                        post_control_async(
-                                            self.prefs.server_url.clone(),
-                                            "/v1/load",
-                                            json!({ "model": m.id }),
-                                            self.telemetry.clone(),
-                                            format!("Loading {}", m.id),
-                                        );
+                                    let resp = ui.selectable_label(
+                                        is_loaded,
+                                        RichText::new(label).monospace().color(col),
+                                    );
+                                    let error = pack_error.or(m.status.error.as_deref());
+                                    let resp = if let Some(detail) = error {
+                                        resp.on_hover_text(detail)
+                                    } else {
+                                        resp
+                                    };
+                                    if resp.clicked() && !is_loaded {
+                                        if is_failed || pack_error.is_some() {
+                                            let detail = error.unwrap_or("Model failed to load (see Logs).");
+                                            self.notify(format!("{}: {detail}", m.id), ERR);
+                                        } else if !is_starting && !snap.action_busy {
+                                            post_control_async(
+                                                self.prefs.server_url.clone(),
+                                                "/v1/load",
+                                                json!({ "model": m.id }),
+                                                self.telemetry.clone(),
+                                                format!("Loading {}", m.id),
+                                            );
+                                        }
                                     }
                                 }
                             });
@@ -886,6 +1033,7 @@ impl BasaltUiApp {
                                     FooterBanner::Action { .. } => {
                                         if let Ok(mut st) = self.telemetry.lock() {
                                             st.action_message = None;
+                                            st.action_model = None;
                                             st.action_is_error = false;
                                             st.action_updated_at = None;
                                         }
@@ -971,10 +1119,11 @@ impl BasaltUiApp {
 impl eframe::App for BasaltUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(500));
-        // Auto-refresh discovered Basalt config schema whenever a Git Pull / Build completes
+        // Auto-refresh discovered Basalt config schema & compiled model list whenever a Git Pull / Build completes
         let now_building = self.proc_mgr.build_running.load(Ordering::SeqCst);
         if self.prev_build_running && !now_building {
             self.schema_mgr.refresh(self.root_path());
+            self.refresh_local_files();
         }
         self.prev_build_running = now_building;
 

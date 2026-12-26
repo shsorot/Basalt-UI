@@ -138,7 +138,7 @@ impl BasaltUiApp {
         let local_packs: Vec<PathBuf> = self
             .local_models
             .iter()
-            .map(|(name, _)| self.root_path().join("models").join(name))
+            .map(|pack| pack.path.clone())
             .collect();
 
         // Main form card
